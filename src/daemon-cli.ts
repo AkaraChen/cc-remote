@@ -44,14 +44,18 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
       mkdirSync(dirname(unit), { recursive: true });
       writeFileSync(unit, `[Unit]\nDescription=cc-remote daemon\n\n[Service]\nExecStart=${wrapper} serve\nRestart=on-failure\nRestartSec=2\n\n[Install]\nWantedBy=default.target\n`);
       run(["systemctl", "--user", "daemon-reload"]);
-      const code = run(["systemctl", "--user", "enable", "--now", "cc-remoted.service"]);
-      if (code !== 0) return code;
+      const enableCode = run(["systemctl", "--user", "enable", "cc-remoted.service"]);
+      if (enableCode !== 0) return enableCode;
+      const restartCode = run(["systemctl", "--user", "restart", "cc-remoted.service"]);
+      if (restartCode !== 0) return restartCode;
       Bun.spawnSync(["loginctl", "enable-linger", userInfo().username], { stdout: "ignore", stderr: "ignore" });
       await waitDaemon();
       console.log("installed cc-remoted (systemd user service)");
       return 0;
     }
-    if (!(await ask({ version: true }).then(() => true, () => false))) { startDaemon(); await waitDaemon(); }
+    if (await ask({ version: true }).then(() => true, () => false)) await stopDaemon();
+    startDaemon();
+    await waitDaemon();
     console.log("installed cc-remoted (background daemon)");
     return 0;
   }
@@ -69,7 +73,9 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
     try {
       const s = await ask<{ version: string; protocol: number; pid: number; instances: InstanceInfo[] }>({ status: true });
       console.log(`daemon: v${s.version} (protocol ${s.protocol}, pid ${s.pid}), ${s.instances.length} instance(s)`);
-      for (const i of s.instances) console.log(`  ${i.id}  ${i.state}  pid=${i.pid ?? "-"}  bytes=${i.base}..${i.end}  ${i.cwd}`);
+      for (const i of s.instances) {
+        console.log(`  ${i.id}  ${i.state}  pid=${i.pid ?? "-"}  lines=${i.baseSeq}..${i.outSeq}  bytes=${i.bytes}  ${i.cwd}`);
+      }
       return 0;
     } catch { console.log("daemon: not running"); return 1; }
   }
