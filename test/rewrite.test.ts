@@ -96,16 +96,19 @@ describe("Bash rules", () => {
 });
 
 describe("ssh", () => {
-  test("adds keepalives after a custom ssh command, so its own -o options win", () => {
+  test("adds keepalives and ControlMaster after a custom ssh command when not already specified", () => {
     const saved = Bun.env.CC_REMOTE_SSH;
     try {
       Bun.env.CC_REMOTE_SSH = "/usr/bin/ssh -o ServerAliveInterval=60 -p 2222";
-      expect(rsh()).toEqual(["/usr/bin/ssh", "-o", "ServerAliveInterval=60", "-p", "2222", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]);
+      const custom = rsh();
+      expect(custom.slice(0, 5)).toEqual(["/usr/bin/ssh", "-o", "ServerAliveInterval=60", "-p", "2222"]);
+      if (process.platform !== "win32") expect(custom).toContain("ControlMaster=auto");
+      expect(custom.slice(-4)).toEqual(["-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"]);
       Bun.env.CC_REMOTE_SSH = "tsh ssh";
       expect(rsh()).toEqual(["tsh", "ssh"]);
       delete Bun.env.CC_REMOTE_SSH;
       expect(rsh()).toContain("ServerAliveCountMax=3");
-      expect(rsh()).toContain("ControlMaster=auto");
+      if (process.platform !== "win32") expect(rsh()).toContain("ControlMaster=auto");
     } finally {
       if (saved === undefined) delete Bun.env.CC_REMOTE_SSH;
       else Bun.env.CC_REMOTE_SSH = saved;

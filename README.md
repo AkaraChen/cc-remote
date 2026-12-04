@@ -177,18 +177,21 @@ opens the login page in your local browser, takes the redirect on `localhost`, a
 server's real tools appear. The tokens are kept in `~/.config/cc-remote/mcp-auth/`, separately
 from Claude Code's.
 
-**ssh.** By default all sessions share one connection (`ControlMaster`, kept open for 10 minutes).
-Every connection sends `ServerAliveInterval=15` and `ServerAliveCountMax=3`, so a dead link fails
-in about a minute instead of hanging. If an `-o` with the same name comes earlier in
-`CC_REMOTE_SSH`, that one is used instead. Windows' OpenSSH can't share connections, so there each
-session opens its own.
+**ssh.** By default all sessions share one connection (`ControlMaster`, kept open for 10 minutes),
+even when `CC_REMOTE_SSH` sets a custom `ssh` command (unless you explicitly specify `-M`, `-S`,
+`ControlMaster`, or `ControlPath`). Every connection sends `ServerAliveInterval=15` and
+`ServerAliveCountMax=3`, so a dead link fails in about a minute instead of hanging. If an `-o`
+with the same name comes earlier in `CC_REMOTE_SSH`, that one is used instead. Windows' OpenSSH
+can't share connections, so there each session opens its own.
 
 **Optional server daemon (reconnect across SSH drops).** By default nothing needs to run on the
-server. If you want in-flight sessions to survive brief SSH disconnects and resume by byte offset,
+server. If you want in-flight sessions to survive brief SSH disconnects and resume seamlessly,
 install `cc-remote` on the server and run `cc-remote daemon install` there (creates
-`~/.local/bin/cc-remoted` and a systemd user service or detached daemon). When detected by
-`cc-remote`, sessions keep `claude` alive on disconnect and replay missed bytes from a local
-`bun:sqlite` spool (`~/.cc-remote/daemon.db`) on reconnect.
+`~/.local/bin/cc-remoted` and a systemd user service or detached daemon; re-run `daemon install`
+after upgrading to restart any running daemon). When detected by `cc-remote`, sessions speak an
+NDJSON stream protocol (v2) that keeps `claude` alive on disconnect, replays missed stdout lines
+from a line-level `bun:sqlite` spool (`~/.cc-remote/daemon.db`), preserves `stderr` and the real
+exit status, and resends unacknowledged `stdin` lines on reconnect.
 - Set `CC_REMOTE_DAEMON=off` locally to bypass the daemon and use direct SSH.
 - Set `CC_REMOTE_STEAL=1` locally to take over a session that is still attached elsewhere.
 - The daemon is only a transport accelerator: the `.jsonl` transcript remains the source of truth.

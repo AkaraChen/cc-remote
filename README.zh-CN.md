@@ -161,16 +161,19 @@ cc-remote 会先把它复制到服务器。在服务器上，每个本地目录�
 调用它会在本机浏览器打开登录页，在 `localhost` 接收回调，之后服务器真正的工具就会出现。
 令牌保存在 `~/.config/cc-remote/mcp-auth/`，与 Claude Code 自己的分开。
 
-**ssh。** 默认所有会话共享一个连接（`ControlMaster`，保持 10 分钟）。每个连接都会设置
-`ServerAliveInterval=15` 和 `ServerAliveCountMax=3`，连接断了大约一分钟内就会报错，而不是一直卡住。
-如果 `CC_REMOTE_SSH` 里更早出现了同名的 `-o`，则以那个为准。Windows 的 OpenSSH 不能共享连接，
+**ssh。** 默认所有会话共享一个连接（`ControlMaster`，保持 10 分钟），即使通过
+`CC_REMOTE_SSH` 自定义了 `ssh` 命令也会自动保留复用（除非你显式传入了 `-M`、`-S`、
+`ControlMaster` 或 `ControlPath`）。每个连接都会设置 `ServerAliveInterval=15` 和
+`ServerAliveCountMax=3`，连接断了大约一分钟内就会报错，而不是一直卡住。如果
+`CC_REMOTE_SSH` 里更早出现了同名的 `-o`，则以那个为准。Windows 的 OpenSSH 不能共享连接，
 所以在 Windows 上每个会话各开一个连接。
 
-**可选服务端 daemon（SSH 断线按字节续传）。** 默认情况下服务器不需要安装任何东西。如果希望会话在
-SSH 短暂断线后保活并按字节偏移自动续传，可以在服务器上安装 `cc-remote` 并运行
-`cc-remote daemon install`（会安装 `~/.local/bin/cc-remoted` 及 systemd user service 或后台进程）。
-检测到服务端已安装后，断线时 daemon 会保持 `claude` 运行并将输出写入 `bun:sqlite` spool
-（`~/.cc-remote/daemon.db`），重连时按偏移无缝回放。
+**可选服务端 daemon（SSH 断线双向续传）。** 默认情况下服务器不需要安装任何东西。如果希望会话在
+SSH 短暂断线后保活并双向无损续传，可以在服务器上安装 `cc-remote` 并运行
+`cc-remote daemon install`（会安装 `~/.local/bin/cc-remoted` 及 systemd user service 或后台进程；
+升级后再次运行 `daemon install` 会自动重启旧进程）。检测到服务端已安装后，传输层走标准
+NDJSON（协议 v2）：断线时保持 `claude` 运行，将 stdout 按行写入 `bun:sqlite` spool
+（`~/.cc-remote/daemon.db`）并在重连时精确回放，同时保留 `stderr` 尾缓冲与真实退出码，并自动补发未确认的 `stdin` 行。
 - 本地设置 `CC_REMOTE_DAEMON=off` 可强制关闭 daemon，完全退回直连 SSH。
 - 本地设置 `CC_REMOTE_STEAL=1` 可接管仍在其他连接上占用的会话。
 - daemon 只是传输加速器，`.jsonl` transcript 永远是唯一真相：如果 daemon 自身重启或退出，
