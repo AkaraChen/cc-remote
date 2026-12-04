@@ -67,8 +67,13 @@ that ships with Windows 10 and later.
 
 ## Install
 
+`main` is currently experimental, so installing the stable `v0.1.0` release
+(`063f81524e84b7ad40a203d4c7da6f92fcfd2e41`) is recommended. If you want to try the experimental
+changes, skip the `git checkout` step and build directly from `main`.
+
 ```sh
 git clone https://github.com/AkaraChen/cc-remote && cd cc-remote
+git checkout 063f81524e84b7ad40a203d4c7da6f92fcfd2e41 # v0.1.0
 bun install
 bun run compile    # builds the binary for this machine into dist/cc-remote
 bun link           # puts cc-remote on your PATH, in ~/.bun/bin

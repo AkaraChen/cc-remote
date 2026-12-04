@@ -60,8 +60,12 @@ cc-remote 让 Claude Code 跑在一台你能 ssh 上去的服务器上，而它�
 
 ## 安装
 
+`main` 分支目前处于实验阶段，建议安装稳定版本 `v0.1.0`（`063f81524e84b7ad40a203d4c7da6f92fcfd2e41`）。
+如果想体验实验性改动，跳过 `git checkout` 直接留在 `main` 构建即可。
+
 ```sh
 git clone https://github.com/AkaraChen/cc-remote && cd cc-remote
+git checkout 063f81524e84b7ad40a203d4c7da6f92fcfd2e41 # v0.1.0
 bun install
 bun run compile    # 为当前机器构建二进制，输出到 dist/cc-remote
 bun link           # 把 cc-remote 加到 PATH，位于 ~/.bun/bin
