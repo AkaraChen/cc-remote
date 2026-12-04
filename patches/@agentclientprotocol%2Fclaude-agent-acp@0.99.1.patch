@@ -27,15 +27,31 @@ index a86e0a1f3fec00bd1d021f84ba5c50a0fb02ba77..70048efbc36c8bfc2815e96d9ae11b44
  export async function claudeCliPath() {
      if (process.env.CLAUDE_CODE_EXECUTABLE) {
          return process.env.CLAUDE_CODE_EXECUTABLE;
-@@ -9240,7 +9245,7 @@ export class ClaudeAcpAgent {
+@@ -9238,9 +9243,10 @@ export class ClaudeAcpAgent {
+         if (abortController?.signal.aborted) {
+             throw new Error("Cancelled");
          }
++        const effectiveOptions = queryOptionsTransform ? await queryOptionsTransform(options) : options;
          const q = query({
              prompt: input,
 -            options,
-+            options: queryOptionsTransform ? await queryOptionsTransform(options) : options,
++            options: effectiveOptions,
          });
          this.useAuthStatusSettings(settingsManager, configuredSettingsObject, userProvidedOptions?.env);
          const authSettingsEpoch = this.authEpoch;
+@@ -9348,10 +9354,10 @@ export class ClaudeAcpAgent {
+                 : allowedModels;
+             const { modes, autoModeFallbackWarningPending } = await this.sessionModes.initialize({
+                 query: q,
+-                requestedMode: initialPermissionMode,
++                requestedMode: effectiveOptions.permissionMode ?? initialPermissionMode,
+                 currentModelInfo,
+                 currentModelId: models.currentModelId,
+-                allowBypass,
++                allowBypass: allowBypass && effectiveOptions.allowDangerouslySkipPermissions !== false,
+             });
+             timing.phase("modes");
+             const agents = await discoverCustomAgents(q);
 diff --git a/dist/lib.d.ts b/dist/lib.d.ts
 index 88e1b50da23938bd8c1ba96f466ce2ada5937d58..f5db226187d5057653060e921cb2b8140a59a191 100644
 --- a/dist/lib.d.ts

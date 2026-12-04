@@ -77,36 +77,72 @@ const argument = (args: string[], name: string) => {
 
 export const daemonEnabled = () => Bun.env.CC_REMOTE_DAEMON !== "off";
 
-const probeCache = new Map<string, { result: { version?: string; ms: number }; until: number }>();
+export type HostProbe = { root?: boolean; sandbox?: boolean; version?: string; ms: number };
 
-/** Asynchronously probes whether `cc-remoted` is installed on the host (caches success, 60s on failure). */
-export async function probeDaemon(host: string, fresh = false): Promise<{ version?: string; ms: number }> {
-  const key = `${host}\0${Bun.env.CC_REMOTE_SSH ?? ""}`;
+const probeCache = new Map<string, { result: HostProbe; until: number }>();
+
+/**
+ * Probes remote uid, `IS_SANDBOX`, and (when daemon is enabled) `cc-remoted version` in one SSH
+ * round-trip. Caches permanently once daemon version is found (or valid uid when daemon is off),
+ * otherwise retries after 60s.
+ */
+export async function probeHost(host: string, fresh = false, timeoutMs = 4000): Promise<HostProbe> {
+  const checkDaemon = daemonEnabled();
+  const key = `${host}\0${Bun.env.CC_REMOTE_SSH ?? ""}\0${checkDaemon ? "1" : "0"}`;
   const hit = !fresh ? probeCache.get(key) : undefined;
   if (hit && Date.now() < hit.until) return hit.result;
 
+  const uidCmd = `printf '%s\\t%s\\t' "$(id -u)" "\${IS_SANDBOX:-}"`;
+  const cmd = checkDaemon ? `${uidCmd}; ${REMOTE_PATH} cc-remoted version 2>/dev/null || true` : uidCmd;
+
   const start = Date.now();
-  let result: { version?: string; ms: number };
+  let result: HostProbe;
   try {
-    const proc = Bun.spawn([...rsh(), "-T", host, `${REMOTE_PATH} cc-remoted version`], {
+    const proc = Bun.spawn([...rsh(), "-T", host, cmd], {
       stdout: "pipe",
       stderr: "ignore",
       stdin: "ignore",
     });
-    const timer = setTimeout(() => { try { proc.kill(); } catch {} }, 4000);
+    let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const [code, out] = await Promise.all([proc.exited, new Response(proc.stdout).text()]);
-      const version = code === 0 ? out.trim() : "";
-      result = version ? { version, ms: Date.now() - start } : { ms: Date.now() - start };
+      const out = await Promise.race([
+        Promise.all([proc.exited, new Response(proc.stdout).text()])
+          .then(([code, text]) => ({ code, text }))
+          .catch(() => null),
+        new Promise<null>((resolve) => {
+          timer = setTimeout(() => {
+            try { proc.kill(); } catch {}
+            resolve(null);
+          }, timeoutMs);
+        }),
+      ]);
+      const ms = Date.now() - start;
+      if (out && out.code === 0) {
+        const parts = out.text.split("\t");
+        if (parts.length >= 3 && /^\d+$/.test(parts[0]!)) {
+          const root = parts[0] === "0";
+          const sandbox = parts[1] === "1";
+          const version = checkDaemon ? parts.slice(2).join("\t").trim() || undefined : undefined;
+          result = { root, sandbox, ...(version ? { version } : {}), ms };
+        } else {
+          result = { ms };
+        }
+      } else {
+        result = { ms };
+      }
     } finally {
       clearTimeout(timer);
     }
   } catch {
     result = { ms: Date.now() - start };
   }
-  probeCache.set(key, { result, until: result.version ? Infinity : Date.now() + 60_000 });
+  const permanent = checkDaemon ? Boolean(result.version) : result.root !== undefined;
+  probeCache.set(key, { result, until: permanent ? Infinity : Date.now() + 60_000 });
   return result;
 }
+
+/** Backward-compatible alias for `probeHost`. */
+export const probeDaemon = (host: string, fresh = false): Promise<HostProbe> => probeHost(host, fresh);
 
 /**
  * The SDK normally spawns claude locally and talks to it over stdin/stdout. We hand it ssh

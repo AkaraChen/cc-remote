@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { channel } from "../../src/channel";
 import { ask } from "../../src/daemon";
 import type { SpawnLike } from "../../src/proxy";
-import { probeDaemon, spawner } from "../../src/ssh";
+import { probeHost, spawner } from "../../src/ssh";
 import { ENDED, GONE, readLine, type Ack, type Hello, type InstanceInfo } from "../../src/wire";
 
 const root = mkdtempSync(join(tmpdir(), "cc-remote-daemon-e2e-"));
@@ -166,7 +166,7 @@ await step("1. no-daemon zero regression", async () => {
     const h1b = makeHome("h1b");
     Bun.env.CC_REMOTE_SSH = makeSshWrap(h1b);
     delete Bun.env.CC_REMOTE_DAEMON;
-    const probe = await probeDaemon("fakehost-no-daemon", true);
+    const probe = await probeHost("fakehost-no-daemon", true);
     assert(!probe.version, `expected uninstalled host, got ${probe.version}`);
   } finally {
     if (prevSsh === undefined) delete Bun.env.CC_REMOTE_SSH; else Bun.env.CC_REMOTE_SSH = prevSsh;

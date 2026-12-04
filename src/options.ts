@@ -4,7 +4,7 @@ import { localMcpServers } from "./mcp";
 import { LOCAL, PREFIX, READS, REMOVED, widenMatcher } from "./names";
 import { environment } from "./prompt";
 import { mirror } from "./sessions";
-import { daemonEnabled, probeDaemon, spawner } from "./ssh";
+import { daemonEnabled, probeHost, spawner } from "./ssh";
 import { localTools } from "./tools";
 
 type SystemPrompt = Options["systemPrompt"];
@@ -38,15 +38,23 @@ export function remote(host: string) {
   return async (options: Options): Promise<Options> => {
     const cwd = options.cwd ?? process.cwd();
     // Extra directories are local paths; the host has none of them. They go in the prompt instead.
+    const needProbe = daemonEnabled() || options.allowDangerouslySkipPermissions !== false;
     const [env, local, probe] = await Promise.all([
       environment(cwd, options.additionalDirectories ?? []),
       localMcpServers(cwd),
-      daemonEnabled() ? probeDaemon(host) : undefined,
+      needProbe ? probeHost(host) : undefined,
     ]);
+    const forbidBypass = Boolean(probe?.root && !probe.sandbox);
     return {
       ...options,
+      ...(forbidBypass
+        ? {
+            allowDangerouslySkipPermissions: false,
+            ...(options.permissionMode === "bypassPermissions" ? { permissionMode: "default" as const } : {}),
+          }
+        : {}),
       pathToClaudeCodeExecutable: "claude",
-      spawnClaudeCodeProcess: spawner(host, cwd, { CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" }, Boolean(probe?.version)),
+      spawnClaudeCodeProcess: spawner(host, cwd, { CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" }, daemonEnabled() && Boolean(probe?.version)),
       additionalDirectories: [],
       systemPrompt: withEnvironment(options.systemPrompt, env),
       // The client's servers win over the config's: it chose them for this session.

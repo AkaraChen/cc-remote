@@ -9,7 +9,7 @@ import pkg from "../package.json";
 import { runDaemonCli } from "./daemon-cli";
 import { remote } from "./options";
 import { WINDOWS } from "./platform";
-import { daemonEnabled, probeDaemon, quote, REMOTE_PATH, rsh, runRemote } from "./ssh";
+import { daemonEnabled, probeHost, quote, REMOTE_PATH, rsh, runRemote } from "./ssh";
 import { killAll } from "./tools";
 import { home } from "./tools/util";
 
@@ -83,8 +83,11 @@ async function doctor(target: string) {
   if ((await proc.exited) !== 0 || !out) fail(`could not run claude on ${target}`);
   console.log(`remote claude: ${out}`);
   if (older(out.split(" ")[0]!, MIN_CLAUDE)) fail(`remote claude is older than ${MIN_CLAUDE}. Run \`claude update\` on ${target}.`);
-  const d = daemonEnabled() ? await probeDaemon(target, true) : undefined;
-  console.log(`daemon: ${!daemonEnabled() ? "disabled" : d?.version ? `${d.version} (${d.ms}ms)` : `not installed (${d?.ms ?? 0}ms)`}`);
+  const probe = await probeHost(target, true);
+  if (probe.root) {
+    console.log(`remote user: root (${probe.sandbox ? "IS_SANDBOX=1" : "bypassPermissions disabled"})`);
+  }
+  console.log(`daemon: ${!daemonEnabled() ? "disabled" : probe.version ? `${probe.version} (${probe.ms}ms)` : `not installed (${probe.ms}ms)`}`);
   console.log("ok");
 }
 
