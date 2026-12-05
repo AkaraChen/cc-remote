@@ -233,6 +233,34 @@ describe("openSpool", () => {
       s2.close();
     }
   });
+
+  test("appendBatch inserts multiple UTF-8 lines transactionally and handles empty batches", () => {
+    const spool = openSpool(":memory:");
+    try {
+      expect(spool.appendBatch("b1", 1, [])).toBe(0);
+      expect(spool.appendBatch("b1", 1, ["", "hello", "你好"])).toBe(14);
+      expect(collect(spool, "b1", 0)).toEqual([
+        { seq: 1, line: "" },
+        { seq: 2, line: "hello" },
+        { seq: 3, line: "你好" },
+      ]);
+    } finally {
+      spool.close();
+    }
+  });
+
+  test("trim handles empty spool and repeated no-op trims cleanly", () => {
+    const spool = openSpool(":memory:");
+    try {
+      expect(spool.trim("empty", 500, 1000)).toEqual({ baseSeq: 0, bytes: 0 });
+      spool.appendBatch("t4", 1, Array.from({ length: 10 }, (_, i) => `L${String(i + 1).padStart(2, "0")}_${"x".repeat(95)}`));
+      expect(spool.trim("t4", 500, 1000)).toEqual({ baseSeq: 5, bytes: 500 });
+      expect(spool.trim("t4", 500, 1000)).toEqual({ baseSeq: 5, bytes: 500 });
+      expect(collect(spool, "t4", 5).map((x) => x.seq)).toEqual([6, 7, 8, 9, 10]);
+    } finally {
+      spool.close();
+    }
+  });
 });
 
 describe("splitArgs, rsh, and uploadCommand", () => {

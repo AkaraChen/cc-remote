@@ -5,7 +5,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { remote } from "../src/options";
-import { probeHost } from "../src/ssh";
+import { invalidateProbeCache, probeHost } from "../src/ssh";
 
 const dir = mkdtempSync(join(tmpdir(), "cc-remote-probe-"));
 const wsDir = join(dir, "ws");
@@ -80,20 +80,28 @@ function makeMockSsh(name: string, opts: MockSshOpts = {}) {
   };
 }
 
-async function withEnv(vars: { CC_REMOTE_SSH?: string; CC_REMOTE_DAEMON?: string }, fn: () => Promise<void>) {
+async function withEnv(
+  vars: { CC_REMOTE_SSH?: string; CC_REMOTE_DAEMON?: string; CC_REMOTE_CACHE_DIR?: string },
+  fn: () => Promise<void>,
+) {
   const prevSsh = Bun.env.CC_REMOTE_SSH;
   const prevDaemon = Bun.env.CC_REMOTE_DAEMON;
+  const prevCache = Bun.env.CC_REMOTE_CACHE_DIR;
   try {
     if (vars.CC_REMOTE_SSH === undefined) delete Bun.env.CC_REMOTE_SSH;
     else Bun.env.CC_REMOTE_SSH = vars.CC_REMOTE_SSH;
     if (vars.CC_REMOTE_DAEMON === undefined) delete Bun.env.CC_REMOTE_DAEMON;
     else Bun.env.CC_REMOTE_DAEMON = vars.CC_REMOTE_DAEMON;
+    if (vars.CC_REMOTE_CACHE_DIR === undefined) delete Bun.env.CC_REMOTE_CACHE_DIR;
+    else Bun.env.CC_REMOTE_CACHE_DIR = vars.CC_REMOTE_CACHE_DIR;
     await fn();
   } finally {
     if (prevSsh === undefined) delete Bun.env.CC_REMOTE_SSH;
     else Bun.env.CC_REMOTE_SSH = prevSsh;
     if (prevDaemon === undefined) delete Bun.env.CC_REMOTE_DAEMON;
     else Bun.env.CC_REMOTE_DAEMON = prevDaemon;
+    if (prevCache === undefined) delete Bun.env.CC_REMOTE_CACHE_DIR;
+    else Bun.env.CC_REMOTE_CACHE_DIR = prevCache;
   }
 }
 
@@ -206,6 +214,52 @@ describe("probeHost", () => {
       expect(secondOn.version).toBe("0.1.0 (protocol 1)");
       expect(mock.readCmds()).toHaveLength(2);
       expect(mock.readCmds()[1]).toContain("cc-remoted version");
+    });
+  });
+
+  test("reads wrapper header line 2 without executing cc-remoted", async () => {
+    const mock = makeMockSsh("wrapper-header", { uid: 0 });
+    const marker = join(dir, "wrapper-header/executed.marker");
+    const wrapper = join(dir, "wrapper-header/home/.local/bin/cc-remoted");
+    writeFileSync(wrapper, `#!/bin/sh\n# cc-remoted 0.1.0 protocol=2\ntouch ${quoteSh(marker)}\nexit 99\n`);
+    chmodSync(wrapper, 0o755);
+
+    await withEnv({ CC_REMOTE_SSH: mock.sshPath }, async () => {
+      const res = await probeHost("header-host", true);
+      expect(res.root).toBe(true);
+      expect(res.version).toBe("0.1.0 (protocol 2)");
+      expect(existsSync(marker)).toBe(false);
+    });
+  });
+
+  test("persists disk cache across processes and clears via invalidateProbeCache", async () => {
+    const cacheDir = mkdtempSync(join(dir, "probe-cache-"));
+    const mock = makeMockSsh("disk-cache", { uid: 1000, daemonVersion: "0.1.0 (protocol 2)", logCmds: true });
+
+    await withEnv({ CC_REMOTE_SSH: mock.sshPath, CC_REMOTE_CACHE_DIR: cacheDir }, async () => {
+      const first = await probeHost("disk-host", false);
+      expect(first.version).toBe("0.1.0 (protocol 2)");
+      expect(mock.readCmds()).toHaveLength(1);
+
+      const env: Record<string, string | undefined> = {
+        ...process.env,
+        CC_REMOTE_SSH: mock.sshPath,
+        CC_REMOTE_CACHE_DIR: cacheDir,
+      };
+      delete env.CC_REMOTE_DAEMON;
+      const proc = Bun.spawn(
+        [process.execPath, "-e", 'import { probeHost } from "./src/ssh.ts"; console.log(JSON.stringify(await probeHost("disk-host", false)));'],
+        { cwd: join(import.meta.dir, ".."), env, stdout: "pipe", stderr: "pipe", stdin: "ignore" },
+      );
+      const [code, stdout] = await Promise.all([proc.exited, new Response(proc.stdout).text()]);
+      expect(code).toBe(0);
+      expect(JSON.parse(stdout).version).toBe("0.1.0 (protocol 2)");
+      expect(mock.readCmds()).toHaveLength(1);
+
+      invalidateProbeCache("disk-host");
+      const after = await probeHost("disk-host", false);
+      expect(after.version).toBe("0.1.0 (protocol 2)");
+      expect(mock.readCmds()).toHaveLength(2);
     });
   });
 });
@@ -396,5 +450,16 @@ describe("doctor", () => {
     expect(r3.stdout).not.toContain("remote user:");
     expect(r3.stdout).toContain("daemon:");
     expect(r3.stdout).toContain("ok");
+
+    const oneSsh = makeMockSsh("doctor-single-ssh", {
+      uid: 1000,
+      daemonVersion: "0.1.0 (protocol 2)",
+      claudeVersion: "2.1.248 (Claude Code)",
+      logCmds: true,
+    });
+    const r4 = await runDoctor(oneSsh.sshPath);
+    expect(r4.code).toBe(0);
+    expect(r4.stdout).toContain("0.1.0 (protocol 2)");
+    expect(oneSsh.readCmds()).toHaveLength(1);
   });
 });
