@@ -1,45 +1,35 @@
 import { $ } from "bun";
 import { release, type } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { LOCAL } from "./names";
-import { WINDOWS } from "./platform";
-import { home } from "./tools/util";
+import { ancestors, home, WINDOWS } from "./platform";
 
-const run = (cmd: ReturnType<typeof $>, cwd: string) => cmd.cwd(cwd).quiet().nothrow().text().then((s) => s.trim());
+const run = (cmd: ReturnType<typeof $>, cwd: string) => cmd.cwd(cwd).quiet().nothrow().text().then((s) => s.trimEnd());
 
-/** CLAUDE.md files claude would load for this directory: the user's, then every ancestor's, nearest last. */
 async function memory(cwd: string): Promise<string> {
-  const dirs: string[] = [];
-  for (let d = cwd; ; d = dirname(d)) {
-    dirs.unshift(d);
-    if (d === dirname(d)) break;
-  }
-  const candidates = [
+  const paths = [...new Set([
     join(home, ".claude", "CLAUDE.md"),
-    ...dirs.flatMap((d) => [join(d, "CLAUDE.md"), join(d, ".claude", "CLAUDE.md"), join(d, "CLAUDE.local.md")]),
-  ];
-  const found: string[] = [];
-  for (const path of new Set(candidates)) {
-    const file = Bun.file(path);
-    if (await file.exists()) found.push(`Contents of ${path}:\n\n${(await file.text()).trim()}`);
-  }
-  if (!found.length) return "";
-  return `\n\n# claudeMd\nCodebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.\n\n${found.join("\n\n")}`;
+    ...ancestors(cwd).flatMap((d) => [join(d, "CLAUDE.md"), join(d, ".claude", "CLAUDE.md"), join(d, "CLAUDE.local.md")]),
+  ])];
+  const found = (await Promise.all(paths.map(async (p) => {
+    const f = Bun.file(p);
+    return (await f.exists()) ? `Contents of ${p}:\n\n${(await f.text()).trim()}` : "";
+  }))).filter(Boolean);
+  return found.length
+    ? `\n\n# claudeMd\nCodebase and user instructions are shown below. Be sure to adhere to these instructions. IMPORTANT: These instructions OVERRIDE any default behavior and you MUST follow them exactly as written.\n\n${found.join("\n\n")}`
+    : "";
 }
 
 async function git(cwd: string): Promise<string> {
-  const branch = await run($`git rev-parse --abbrev-ref HEAD`, cwd);
-  if (!branch) return "";
-  const status = (await run($`git status --short`, cwd)).split("\n").slice(0, 40).join("\n");
-  const log = await run($`git log --oneline -5`, cwd);
-  return `\n\n# gitStatus\nThis is the git status of the working directory at the start of the conversation.\nCurrent branch: ${branch}\n\nStatus:\n${status || "(clean)"}\n\nRecent commits:\n${log}`;
+  const [rawStatus, log] = await Promise.all([run($`git status --porcelain=v1 -b`, cwd), run($`git log --oneline -5`, cwd)]);
+  if (!rawStatus) return "";
+  const [head = "", ...changes] = rawStatus.split("\n");
+  const h = head.replace(/^##\s*/, "").replace(/^(?:No commits yet|Initial commit) on\s+/, "");
+  const branch = h.startsWith("HEAD ") || h === "HEAD" ? "HEAD" : h.split("...")[0]!;
+  return `\n\n# gitStatus\nThis is the git status of the working directory at the start of the conversation.\nCurrent branch: ${branch}\n\nStatus:\n${changes.slice(0, 40).join("\n") || "(clean)"}\n\nRecent commits:\n${log.trim()}`;
 }
 
-/**
- * Appended to Claude Code's own system prompt. With excludeDynamicSections, claude moves its
- * machine-specific sections (its cwd, git status, memory paths) out of the system prompt; this
- * supplies the local ones in their place.
- */
+/** Supplies local cwd, git status, and CLAUDE.md sections to replace Claude Code's host-side dynamic sections. */
 export async function environment(cwd: string, addDirs: string[] = []): Promise<string> {
   const [gitStatus, claudeMd] = await Promise.all([git(cwd), memory(cwd)]);
   const extra = addDirs.length ? `\n - Additional working directories: ${addDirs.join(", ")}` : "";

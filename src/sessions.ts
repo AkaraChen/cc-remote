@@ -2,7 +2,7 @@ import type { SessionKey, SessionStore, SessionStoreEntry } from "@anthropic-ai/
 import { existsSync, realpathSync } from "node:fs";
 import { appendFile, mkdir } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { home } from "./tools/util";
+import { home } from "./platform";
 
 export const projectsDir = () => join(Bun.env.CLAUDE_CONFIG_DIR ?? join(home, ".claude"), "projects");
 
@@ -20,12 +20,7 @@ export function projectKey(cwd: string): string {
 
 const lines = (entries: SessionStoreEntry[]) => entries.map((e) => `${JSON.stringify(e)}\n`).join("");
 
-/**
- * The remote claude writes the transcript on its host, and mirrors each entry back over the SDK
- * channel. This writes the mirror where a local claude would have written the file, so ACP's
- * session list, history replay, fork and titles read it like any other session. load() returns
- * nothing: the host still has its own copy to resume from.
- */
+/** Mirrors session transcripts written by the remote claude into the local projects folder. */
 export const mirror: SessionStore = {
   async append(key: SessionKey, entries: SessionStoreEntry[]) {
     const dir = join(projectsDir(), key.projectKey);
@@ -33,28 +28,20 @@ export const mirror: SessionStore = {
       await mkdir(dir, { recursive: true });
       return appendFile(join(dir, `${key.sessionId}.jsonl`), lines(entries));
     }
-    // Subagent transcripts, laid out as the SDK's own store import does.
     const base = join(dir, key.sessionId, key.subpath);
     await mkdir(dirname(base), { recursive: true });
-    const meta = entries.filter((e) => e.type === "agent_metadata");
     const rest = entries.filter((e) => e.type !== "agent_metadata");
+    const lastMeta = entries.findLast((e) => e.type === "agent_metadata");
     if (rest.length) await appendFile(`${base}.jsonl`, lines(rest));
-    if (meta.length) {
-      const { type: _, ...last } = meta.at(-1)!;
-      await Bun.write(`${base}.meta.json`, JSON.stringify(last));
-    }
+    if (lastMeta) { const { type: _, ...meta } = lastMeta; await Bun.write(`${base}.meta.json`, JSON.stringify(meta)); }
   },
-  async load() {
-    return null;
-  },
+  load: async () => null,
 };
 
 /** The local transcript of a session, preferring the one under this directory's project. */
 export function localTranscript(sessionId: string, cwd: string): string | undefined {
   const own = join(projectsDir(), projectKey(cwd), `${sessionId}.jsonl`);
   if (existsSync(own)) return own;
-  try {
-    for (const file of new Bun.Glob(`*/${sessionId}.jsonl`).scanSync({ cwd: projectsDir(), absolute: true })) return file;
-  } catch {} // No projects folder yet.
+  try { for (const file of new Bun.Glob(`*/${sessionId}.jsonl`).scanSync({ cwd: projectsDir(), absolute: true })) return file; } catch {}
   return undefined;
 }

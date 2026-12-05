@@ -3,29 +3,17 @@ import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import type { SpawnLike } from "./proxy";
-import {
-  createLineParser,
-  DEFAULT_SPOOL_BYTES,
-  encodeMsg,
-  HANDSHAKE_MAX_BYTES,
-  PROTOCOL,
-  readLine,
-  REMOTE_PATH,
-  type ClientMsg,
-  type LineParser,
-  type ServerMsg,
-  type SpawnSpec,
-} from "./wire";
+import { createLineParser, DEFAULT_SPOOL_BYTES, encodeMsg, HANDSHAKE_MAX_BYTES, PROTOCOL, quote, REMOTE_PATH, type ServerMsg, type SpawnSpec } from "./wire";
 
 export type ChannelOptions = {
-  ssh: string[];
-  spawn: SpawnSpec;
-  signal?: AbortSignal;
-  steal?: boolean;
-  remoteCommand?: string;
-  killCommand?: (id: string) => string;
-  upload?: () => Promise<void>;
+  ssh: string[]; spawn: SpawnSpec; signal?: AbortSignal; steal?: boolean;
+  remoteCommand?: string; killCommand?: (id: string) => string; onReject?: () => void;
 };
+
+const killIfAlive = (p: ChildProcess | undefined, sig: NodeJS.Signals = "SIGTERM") => {
+  if (p && p.exitCode === null && p.signalCode === null) try { p.kill(sig); } catch {}
+};
+const killSoon = (p: ChildProcess, ms: number) => setTimeout(() => killIfAlive(p), ms).unref();
 
 /** Reconnecting NDJSON channel to the remote `cc-remoted attach` door with bidirectional sequence resume. */
 export function channel(opts: ChannelOptions): SpawnLike {
@@ -33,31 +21,28 @@ export function channel(opts: ChannelOptions): SpawnLike {
   const steal = opts.steal ?? (Bun.env.CC_REMOTE_STEAL === "1" || Bun.env.CC_REMOTE_STEAL === "true");
   const dataMaxBytes = Math.max(Number(Bun.env.CC_REMOTE_SPOOL_BYTES) || 0, DEFAULT_SPOOL_BYTES);
   const stdin = new PassThrough(), stdout = new PassThrough(), events = new EventEmitter();
-
-  let lastOut = 0, nextIn = 0;
-  let inQueue: { seq: number; line: string }[] = [];
-  let connectedOnce = false, attempted = false, ready = false, finished = false, killed = false;
-  let exitCode: number | null = null, signalCode: NodeJS.Signals | null = null, attempt = 0;
+  const inQueue: { seq: number; line: string }[] = [];
+  let lastOut = 0, nextIn = 0, attempt = 0, connectedOnce = false, attempted = false, ready = false, finished = false, killed = false;
+  let exitCode: number | null = null, signalCode: NodeJS.Signals | null = null, chunkOut = "";
   let child: ChildProcess | undefined, reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+  let sink = {
+    line: (l: string) => { chunkOut += `${l}\n`; },
+    flush: () => { if (chunkOut) { stdout.write(chunkOut); chunkOut = ""; } },
+    end: () => { sink.flush(); stdout.end(); },
+  };
 
+  const ack = (seq: number) => { while (inQueue.length && inQueue[0]!.seq <= seq) inQueue.shift(); };
   const finish = (code: number | null, signal: NodeJS.Signals | null = null, err?: Error) => {
     if (finished) return;
-    finished = true; ready = false;
-    clearTimeout(reconnectTimer); reconnectTimer = undefined;
+    finished = true;
+    ready = false;
+    clearTimeout(reconnectTimer);
     opts.signal?.removeEventListener("abort", onAbort);
-    exitCode = code; signalCode = signal; stdout.end();
+    exitCode = code;
+    signalCode = signal;
+    sink.end();
     err ? events.emit("error", err) : events.emit("exit", code, signal);
   };
-
-  const remoteKill = () => {
-    const [cmd, ...baseArgs] = opts.ssh;
-    const killCmd = opts.killCommand ? opts.killCommand(id) : `${REMOTE_PATH} exec cc-remoted kill ${id}`;
-    const p = spawn(cmd!, [...baseArgs, killCmd], { stdio: "ignore", windowsHide: true });
-    p.on("error", () => {});
-    p.unref();
-    setTimeout(() => { try { if (p.exitCode === null && p.signalCode === null) p.kill("SIGTERM"); } catch {} }, 5000).unref();
-  };
-
   const stop = (sig: NodeJS.Signals = "SIGTERM", err?: Error) => {
     if (finished) return false;
     killed = true;
@@ -65,173 +50,113 @@ export function channel(opts: ChannelOptions): SpawnLike {
     child = undefined;
     if (ready && proc?.stdin?.writable) {
       proc.stdin.end(encodeMsg({ type: "close" }));
-      setTimeout(() => {
-        try { if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGTERM"); } catch {}
-      }, 1500).unref();
+      killSoon(proc, 1500);
     } else {
-      if (proc && proc.exitCode === null && proc.signalCode === null) {
-        try { proc.kill(sig); } catch {}
+      killIfAlive(proc, sig);
+      if (attempted) {
+        const [cmd, ...base] = opts.ssh;
+        const p = spawn(cmd!, [...base, opts.killCommand ? opts.killCommand(id) : `${REMOTE_PATH} exec cc-remoted kill ${quote(id)}`], { stdio: "ignore", windowsHide: true });
+        p.on("error", () => {}).unref();
+        killSoon(p, 5000);
       }
-      if (attempted || connectedOnce) remoteKill();
     }
     finish(null, sig, err);
     return true;
   };
-
   const onAbort = () => {
     const r = opts.signal?.reason;
     stop("SIGTERM", r instanceof Error ? r : Object.assign(new Error("Aborted"), { name: "AbortError" }));
   };
-
-  const stdinParser = createLineParser(
-    (line) => {
-      const entry = { seq: ++nextIn, line };
-      inQueue.push(entry);
-      if (ready && child?.stdin?.writable) child.stdin.write(encodeMsg({ type: "in", seq: entry.seq, line }));
-    },
-    undefined,
-    Infinity,
-  );
-  stdin.on("data", stdinParser.push).on("end", stdinParser.flush).on("error", () => {});
-
-  const scheduleReconnect = () => {
-    if (finished) return;
-    const delay = Math.min(3000, 500 * 2 ** attempt++) * (0.75 + Math.random() / 2);
-    reconnectTimer = setTimeout(() => { reconnectTimer = undefined; connect(); }, delay);
+  const pushIn = (line: string) => {
+    const entry = { seq: ++nextIn, line };
+    inQueue.push(entry);
+    if (ready && child?.stdin?.writable) child.stdin.write(encodeMsg({ type: "in", seq: entry.seq, line }));
   };
+  const stdinParser = createLineParser(pushIn, undefined, Infinity);
+  stdin.on("data", stdinParser.push).on("end", stdinParser.flush).on("error", () => {});
 
   const connect = () => {
     if (finished) return;
     attempted = true;
-    const [cmd, ...baseArgs] = opts.ssh;
-    const proc = spawn(cmd!, [...baseArgs, opts.remoteCommand ?? `${REMOTE_PATH} exec cc-remoted attach`], {
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    });
+    const [cmd, ...base] = opts.ssh;
+    const proc = spawn(cmd!, [...base, opts.remoteCommand ?? `${REMOTE_PATH} exec cc-remoted attach`], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
     child = proc;
-    let outParser: LineParser | undefined;
+    let handshaked = false;
     proc.stdin!.on("error", () => {});
     proc.stderr!.on("data", (chunk: Buffer) => process.stderr.write(chunk));
+    proc.stdin!.write(encodeMsg({ type: "hello", protocol: PROTOCOL, id, out: lastOut, ...(connectedOnce ? {} : { spawn: opts.spawn }), ...(steal ? { steal: true } : {}) }));
 
-    const hello: ClientMsg = connectedOnce
-      ? { type: "hello", protocol: PROTOCOL, id, out: lastOut, ...(steal ? { steal: true } : {}) }
-      : { type: "hello", protocol: PROTOCOL, id, out: lastOut, spawn: opts.spawn, ...(steal ? { steal: true } : {}) };
-    proc.stdin!.write(encodeMsg(hello));
-
+    const detach = () => {
+      parser.stop();
+      ready = false;
+      if (child === proc) child = undefined;
+    };
     const reject = (msg: string, code: number) => {
       console.error(`cc-remote: ${msg}`);
-      detachLine();
-      outParser?.stop();
-      if (child === proc) child = undefined;
-      try { proc.kill(); } catch {}
+      if (!connectedOnce) opts.onReject?.();
+      detach();
+      killIfAlive(proc);
       finish(code, null);
     };
-
-    const onServerLine = (raw: string) => {
-      if (finished || child !== proc || !raw) return;
-      let msg: ServerMsg;
-      try { msg = JSON.parse(raw) as ServerMsg; } catch {
-        return reject(`invalid daemon message: ${raw.slice(0, 200)}`, 1);
-      }
-      switch (msg.type) {
-        case "out":
-          if (msg.seq > lastOut) {
-            lastOut = msg.seq;
-            stdout.write(`${msg.line}\n`);
+    const installHint = "; run `cc-remote daemon install` on the remote host";
+    const parser = createLineParser(
+      (raw) => {
+        if (finished || child !== proc || (!raw && handshaked)) return;
+        let m: Record<string, any>;
+        try { m = JSON.parse(raw); } catch {
+          return reject(handshaked ? `invalid daemon message: ${raw.slice(0, 200)}` : `invalid daemon response: ${raw.slice(0, 200)}${installHint}`, 1);
+        }
+        if (m?.type === "error" && typeof m.code === "string" && typeof m.message === "string") {
+          return reject(`remote session ${m.code}: ${m.message}`, 1);
+        }
+        if (!handshaked) {
+          if (m?.type !== "ok" || m.protocol !== PROTOCOL || typeof m.in !== "number") {
+            const got = typeof m?.protocol === "number" ? `protocol ${m.protocol}` : "legacy response";
+            return reject(`daemon protocol mismatch (expected protocol ${PROTOCOL}, got ${got})${installHint}`, 1);
           }
+          handshaked = connectedOnce = ready = true;
+          attempt = 0;
+          parser.setMaxBytes(dataMaxBytes);
+          ack(m.in);
+          if (inQueue.length && proc.stdin!.writable) proc.stdin!.write(inQueue.map((q) => encodeMsg({ type: "in", seq: q.seq, line: q.line })).join(""));
           return;
-        case "ack_in":
-          while (inQueue.length && inQueue[0]!.seq <= msg.seq) inQueue.shift();
-          return;
-        case "stderr":
-          if (msg.text) process.stderr.write(msg.text);
-          return;
-        case "exit":
-          outParser?.stop();
-          if (child === proc) child = undefined;
+        }
+        const msg = m as ServerMsg;
+        if (msg.type === "out" && msg.seq > lastOut) {
+          lastOut = msg.seq;
+          sink.line(msg.line);
+        } else if (msg.type === "ack_in") ack(msg.seq);
+        else if (msg.type === "stderr" && msg.text) process.stderr.write(msg.text);
+        else if (msg.type === "exit") {
+          detach();
           try { proc.stdin!.end(); } catch {}
-          setTimeout(() => {
-            try { if (proc.exitCode === null && proc.signalCode === null) proc.kill("SIGTERM"); } catch {}
-          }, 500).unref();
+          killSoon(proc, 500);
           finish(msg.code, msg.signal);
-          return;
-        case "error":
-          return reject(`remote session ${msg.code}: ${msg.message}`, 1);
-      }
+        }
+      },
+      (err) => { if (!finished && child === proc) reject(handshaked ? `daemon stream error: ${err.message}` : `daemon handshake failed: ${err.message}`, 1); },
+      HANDSHAKE_MAX_BYTES,
+    );
+    const onEnd = (err?: Error) => {
+      if (finished || child !== proc) return;
+      detach();
+      if (err && !connectedOnce && (err as NodeJS.ErrnoException).code === "ENOENT") return finish(null, null, err);
+      const delay = Math.min(3000, 500 * 2 ** attempt++) * (0.75 + Math.random() / 2);
+      reconnectTimer = setTimeout(connect, delay);
     };
-
-    const detachLine = readLine(proc.stdout!, (line, rest, err) => {
-      if (finished || child !== proc) return;
-      if (err) return reject(`daemon handshake failed: ${err.message}`, 1);
-      if (line === null) return;
-      let first: any;
-      try { first = JSON.parse(line); } catch {
-        return reject(
-          `invalid daemon response: ${line.slice(0, 200)}; run \`cc-remote daemon install\` on the remote host`,
-          1,
-        );
-      }
-      if (first?.type === "error" && typeof first.code === "string" && typeof first.message === "string") {
-        return reject(`remote session ${first.code}: ${first.message}`, 1);
-      }
-      if (first?.type === "ok" && typeof first.protocol === "number" && typeof first.in === "number") {
-        if (first.protocol !== PROTOCOL) {
-          return reject(
-            `daemon protocol mismatch (expected ${PROTOCOL}, got ${first.protocol}); run \`cc-remote daemon install\` on the remote host`,
-            1,
-          );
-        }
-        connectedOnce = true;
-        attempt = 0;
-        ready = true;
-        while (inQueue.length && inQueue[0]!.seq <= first.in) inQueue.shift();
-        for (const q of inQueue) {
-          if (proc.stdin!.writable) proc.stdin!.write(encodeMsg({ type: "in", seq: q.seq, line: q.line }));
-        }
-        outParser = createLineParser(
-          onServerLine,
-          (streamErr) => reject(`daemon stream error: ${streamErr.message}`, 1),
-          dataMaxBytes,
-        );
-        proc.stdout!.on("data", outParser.push);
-        if (rest.length) outParser.push(rest);
-        return;
-      }
-      const got = typeof first?.protocol === "number" ? `protocol ${first.protocol}` : "legacy response";
-      return reject(
-        `daemon protocol mismatch (expected protocol ${PROTOCOL}, got ${got}); run \`cc-remote daemon install\` on the remote host`,
-        1,
-      );
-    }, HANDSHAKE_MAX_BYTES);
-
-    proc.on("error", (err) => {
-      if (finished || child !== proc) return;
-      detachLine(); outParser?.stop(); ready = false; child = undefined;
-      if (!connectedOnce && (err as NodeJS.ErrnoException).code === "ENOENT") return finish(null, null, err);
-      scheduleReconnect();
-    });
-    proc.on("close", () => {
-      if (finished || child !== proc) return;
-      detachLine(); outParser?.stop(); ready = false; child = undefined;
-      scheduleReconnect();
-    });
+    proc.stdout!.on("data", (c: Buffer) => { parser.push(c); sink.flush(); });
+    proc.on("error", onEnd).on("close", () => onEnd());
   };
 
-  if (opts.signal?.aborted) {
-    queueMicrotask(onAbort);
-  } else {
-    opts.signal?.addEventListener("abort", onAbort, { once: true });
-    if (opts.upload) {
-      opts.upload().catch(() => {}).finally(() => { if (!finished) connect(); });
-    } else {
-      connect();
-    }
-  }
+  if (opts.signal?.aborted) queueMicrotask(onAbort);
+  else { opts.signal?.addEventListener("abort", onAbort, { once: true }); connect(); }
 
   return {
     stdin, stdout,
     get killed() { return killed; }, get exitCode() { return exitCode; }, get signalCode() { return signalCode; },
     kill: (signal) => stop(signal),
     on: (e, l) => events.on(e, l), once: (e, l) => events.once(e, l), off: (e, l) => events.off(e, l),
+    sendLine: pushIn,
+    onLine: (line, flush, end) => { sink = { line, flush, end }; },
   };
 }
