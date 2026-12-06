@@ -3,19 +3,14 @@ import type { Readable } from "node:stream";
 export const PROTOCOL = 2;
 export const HANDSHAKE_MAX_BYTES = 64 * 1024;
 export const DEFAULT_SPOOL_BYTES = 64 * 1024 * 1024;
-
-/** Native installs of claude live in ~/.local/bin, which non-interactive ssh shells often leave off PATH. */
 export const REMOTE_PATH = `PATH="$HOME/.local/bin:$PATH"`;
+export const quote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
 
 export type SpawnSpec = { argv: string[]; cwd: string; env: Record<string, string> };
-
-// Client -> Daemon
 export type ClientMsg =
   | { type: "hello"; protocol: number; id: string; out: number; spawn?: SpawnSpec; steal?: boolean }
   | { type: "in"; seq: number; line: string }
   | { type: "close" };
-
-// Daemon -> Client
 export type ServerMsg =
   | { type: "ok"; protocol: number; in: number }
   | { type: "error"; code: "gone" | "busy" | "refused"; message: string }
@@ -23,23 +18,69 @@ export type ServerMsg =
   | { type: "ack_in"; seq: number }
   | { type: "stderr"; text: string }
   | { type: "exit"; code: number | null; signal: NodeJS.Signals | null };
-
 export type InstanceInfo = {
-  id: string;
-  state: "running" | "detached" | "exited";
-  pid?: number;
-  cwd: string;
-  started: number;
-  baseSeq: number;
-  outSeq: number;
-  inSeq: number;
-  bytes: number;
+  id: string; state: "running" | "detached" | "exited"; pid?: number; cwd: string;
+  started: number; baseSeq: number; outSeq: number; inSeq: number; bytes: number;
 };
-
 export type Control = { version: true } | { status: true } | { kill: string } | { stop: true };
-
-/** Serializes one NDJSON frame for the daemon wire protocol. */
 export const encodeMsg = (msg: ClientMsg | ServerMsg): string => `${JSON.stringify(msg)}\n`;
+
+const stripCr = (b: Buffer, start: number, end: number) =>
+  b.toString("utf8", start, end > start && b[end - 1] === 13 ? end - 1 : end);
+
+/** Splits streamed byte chunks on `\n` (stripping `\r`), decoding UTF-8 lines cleanly across chunk boundaries. */
+export function createLineParser(
+  onLine: (line: string) => void,
+  onError?: (err: Error) => void,
+  maxBytes = DEFAULT_SPOOL_BYTES,
+) {
+  let carry: Buffer | undefined, tailBuf: Buffer | undefined;
+  let tailPos = 0, stopped = false, limit = maxBytes;
+
+  const stop = (): Buffer => {
+    stopped = true;
+    const rest = tailBuf ? tailBuf.subarray(tailPos) : Buffer.alloc(0);
+    carry = tailBuf = undefined;
+    tailPos = 0;
+    return rest;
+  };
+
+  return {
+    push(raw: Buffer | Uint8Array | string) {
+      if (stopped) return;
+      const c = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+      for (let start = 0; !stopped && start < c.length;) {
+        const nl = c.indexOf(10, start);
+        const end = nl < 0 ? c.length : nl;
+        const span = end - start;
+        if ((carry?.length ?? 0) + span > limit) {
+          stop();
+          return onError?.(new Error(`line exceeds ${limit} bytes`));
+        }
+        if (nl < 0) {
+          if (span > 0) carry = carry ? Buffer.concat([carry, c.subarray(start)]) : c.subarray(start);
+          break;
+        }
+        const full = carry ? (span > 0 ? Buffer.concat([carry, c.subarray(start, end)]) : carry) : undefined;
+        const line = full ? stripCr(full, 0, full.length) : stripCr(c, start, end);
+        carry = undefined;
+        tailBuf = c;
+        tailPos = start = nl + 1;
+        onLine(line);
+      }
+      tailBuf = undefined;
+      tailPos = 0;
+    },
+    flush() {
+      if (stopped || !carry?.length) return;
+      const line = stripCr(carry, 0, carry.length);
+      carry = undefined;
+      if (line) onLine(line);
+    },
+    stop,
+    setMaxBytes(n: number) { limit = n; },
+  };
+}
 
 /** Reads one `\n`-delimited line, then detaches and passes the line plus any coalesced tail bytes. */
 export function readLine(
@@ -47,88 +88,20 @@ export function readLine(
   onLine: (line: string | null, rest: Buffer, error?: Error) => void,
   maxBytes = HANDSHAKE_MAX_BYTES,
 ): () => void {
-  const chunks: Buffer[] = [];
-  let len = 0, done = false;
-  const detach = () => { done = true; stream.off("data", onData).off("end", onEnd).off("close", onEnd).off("error", onError); };
-  const finish = (line: string | null, rest: Buffer, error?: Error) => { if (!done) { detach(); onLine(line, rest, error); } };
-  const onData = (raw: Buffer | Uint8Array | string) => {
-    const c = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
-    const nl = c.indexOf(10);
-    if (nl >= 0) {
-      if (len + nl > maxBytes) return finish(null, Buffer.alloc(0), new Error(`line exceeds ${maxBytes} bytes`));
-      const head = chunks.length ? Buffer.concat([...chunks, c.subarray(0, nl)]) : c.subarray(0, nl);
-      return finish((head.at(-1) === 13 ? head.subarray(0, -1) : head).toString("utf8"), c.subarray(nl + 1));
-    }
-    if ((len += c.length) > maxBytes) return finish(null, Buffer.alloc(0), new Error(`line exceeds ${maxBytes} bytes`));
-    if (c.length) chunks.push(c);
+  let done = false;
+  const off = () => {
+    done = true;
+    parser.stop();
+    stream.off("data", parser.push).off("end", onEnd).off("close", onEnd).off("error", onErr);
   };
-  const onEnd = () => finish(null, Buffer.alloc(0));
-  const onError = (err: Error) => finish(null, Buffer.alloc(0), err);
-  stream.on("data", onData).on("end", onEnd).on("close", onEnd).on("error", onError);
-  return detach;
-}
-
-export type LineParser = {
-  push(chunk: Buffer | Uint8Array | string): void;
-  flush(): void;
-  stop(): void;
-};
-
-/**
- * Splits streamed byte chunks on `\n` (stripping optional `\r`), decoding each complete line
- * from raw UTF-8 bytes so multi-byte sequences spanning chunks never tear.
- */
-export function createLineParser(
-  onLine: (line: string) => void,
-  onError?: (err: Error) => void,
-  maxBytes = DEFAULT_SPOOL_BYTES,
-): LineParser {
-  const chunks: Buffer[] = [];
-  let len = 0;
-  let stopped = false;
-
-  const stop = () => {
-    stopped = true;
-    chunks.length = 0;
-    len = 0;
+  const end = (line: string | null, rest: Buffer = Buffer.alloc(0), error?: Error) => {
+    if (done) return;
+    off();
+    onLine(line, rest, error);
   };
-
-  const fail = (err: Error) => {
-    stop();
-    onError?.(err);
-  };
-
-  return {
-    push(raw) {
-      if (stopped) return;
-      const c = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
-      let start = 0;
-      while (!stopped && start < c.length) {
-        const nl = c.indexOf(10, start);
-        if (nl < 0) {
-          const rem = c.subarray(start);
-          if (len + rem.length > maxBytes) return fail(new Error(`line exceeds ${maxBytes} bytes`));
-          if (rem.length) { chunks.push(rem); len += rem.length; }
-          return;
-        }
-        const part = c.subarray(start, nl);
-        if (len + part.length > maxBytes) return fail(new Error(`line exceeds ${maxBytes} bytes`));
-        const full = chunks.length ? Buffer.concat([...chunks, part]) : part;
-        chunks.length = 0;
-        len = 0;
-        const line = (full.at(-1) === 13 ? full.subarray(0, -1) : full).toString("utf8");
-        start = nl + 1;
-        onLine(line);
-      }
-    },
-    flush() {
-      if (stopped || len === 0) return;
-      const full = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks);
-      chunks.length = 0;
-      len = 0;
-      const trimmed = full.at(-1) === 13 ? full.subarray(0, -1) : full;
-      if (trimmed.length) onLine(trimmed.toString("utf8"));
-    },
-    stop,
-  };
+  const parser = createLineParser((l) => end(l, parser.stop()), (e) => end(null, undefined, e), maxBytes);
+  const onEnd = () => end(null);
+  const onErr = (err: Error) => end(null, undefined, err);
+  stream.on("data", parser.push).on("end", onEnd).on("close", onEnd).on("error", onErr);
+  return off;
 }

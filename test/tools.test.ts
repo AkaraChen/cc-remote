@@ -2,14 +2,16 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { bash as makeBash } from "../src/tools/bash";
-import { edit as makeEdit } from "../src/tools/edit";
-import { glob as makeGlob } from "../src/tools/glob";
-import { grep as makeGrep } from "../src/tools/grep";
-import { notebookEdit as makeNotebookEdit } from "../src/tools/notebook";
-import { read as makeRead } from "../src/tools/read";
-import { workspace } from "../src/tools/util";
-import { write as makeWrite } from "../src/tools/write";
+import {
+  bash as makeBash,
+  edit as makeEdit,
+  glob as makeGlob,
+  grep as makeGrep,
+  notebookEdit as makeNotebookEdit,
+  read as makeRead,
+  workspace,
+  write as makeWrite,
+} from "../src/tools";
 
 const dir = mkdtempSync(join(tmpdir(), "cc-remote-test-"));
 const ws = workspace(dir);
@@ -37,6 +39,25 @@ describe("Write and Read", () => {
   test("returns images as image blocks", async () => {
     await Bun.write(join(dir, "x.png"), new Uint8Array([137, 80, 78, 71]));
     expect((await call(read, { file_path: join(dir, "x.png") })).text).toBe("[image]");
+  });
+  test("handles empty files, EOF offsets, no trailing newline, and zero limit", async () => {
+    const empty = join(dir, "empty.txt");
+    await Bun.write(empty, "");
+    expect((await call(read, { file_path: empty })).text).toContain("contents are empty");
+
+    const two = join(dir, "two.txt");
+    await Bun.write(two, "a\nb\n");
+    expect((await call(read, { file_path: two, offset: 3 })).text).toContain("shorter than the provided offset (3). The file has 2 lines.");
+
+    const noNl = join(dir, "nonl.txt");
+    await Bun.write(noNl, "x\ny\nz");
+    expect((await call(read, { file_path: noNl })).text).toBe("     1\tx\n     2\ty\n     3\tz");
+    expect((await call(read, { file_path: noNl, offset: 4 })).text).toContain("shorter than the provided offset (4). The file has 3 lines.");
+    expect(await call(read, { file_path: noNl, offset: 2, limit: 0 })).toEqual({ text: "", error: false });
+
+    const multi = join(dir, "multi.txt");
+    await Bun.write(multi, "alpha\nbeta\ngamma\ndelta\n");
+    expect((await call(read, { file_path: multi, offset: 2, limit: 2 })).text).toBe("     2\tbeta\n     3\tgamma");
   });
 });
 
