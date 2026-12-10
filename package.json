@@ -2,6 +2,7 @@
   "name": "cc-remote",
   "version": "0.1.0",
   "description": "Claude Code as an ACP agent, with the model on a remote host and the tools on your machine",
+  "license": "MIT",
   "type": "module",
   "bin": {
     "cc-remote": "dist/cc-remote"
