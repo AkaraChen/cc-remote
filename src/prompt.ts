@@ -1,10 +1,17 @@
-import { $ } from "bun";
 import { release, type } from "node:os";
 import { join } from "node:path";
 import { LOCAL } from "./names";
 import { ancestors, home, WINDOWS } from "./platform";
 
-const run = (cmd: ReturnType<typeof $>, cwd: string) => cmd.cwd(cwd).quiet().nothrow().text().then((s) => s.trimEnd());
+async function run(argv: string[], cwd: string): Promise<string> {
+  try {
+    const proc = Bun.spawn(argv, { cwd, stdin: "ignore", stdout: "pipe", stderr: "ignore", windowsHide: true });
+    const [out, code] = await Promise.all([new Response(proc.stdout).text(), proc.exited]);
+    return code === 0 ? out.trimEnd() : "";
+  } catch {
+    return "";
+  }
+}
 
 async function memory(cwd: string): Promise<string> {
   const paths = [...new Set([
@@ -21,7 +28,10 @@ async function memory(cwd: string): Promise<string> {
 }
 
 async function git(cwd: string): Promise<string> {
-  const [rawStatus, log] = await Promise.all([run($`git status --porcelain=v1 -b`, cwd), run($`git log --oneline -5`, cwd)]);
+  const [rawStatus, log] = await Promise.all([
+    run(["git", "status", "--porcelain=v1", "-b"], cwd),
+    run(["git", "log", "--oneline", "-5"], cwd),
+  ]);
   if (!rawStatus) return "";
   const [head = "", ...changes] = rawStatus.split("\n");
   const h = head.replace(/^##\s*/, "").replace(/^(?:No commits yet|Initial commit) on\s+/, "");
