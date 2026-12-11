@@ -55,24 +55,39 @@ cc-remote 让 Claude Code 跑在一台你能 ssh 上去的服务器上，而它�
 - **服务器上的 `claude` 已登录。** Claude Code 2.1.248 或更新版本，登录 shell 为 POSIX shell。
   在服务器上运行一次 `claude` 并登录，或者装好 cc-remote 后用 `cc-remote --cli auth login`。
 
-本机需要 [Bun](https://bun.sh) 来构建 cc-remote，构建出的二进制没有任何依赖。
-支持 macOS、Linux 和 Windows；Windows 上还需要 Windows 10 及以上自带的 OpenSSH 客户端。
+预编译的二进制没有任何依赖，支持 macOS、Linux 和 Windows（仅从源码构建时需要 [Bun](https://bun.sh)）；
+Windows 上还需要 Windows 10 及以上自带的 OpenSSH 客户端。
 
 ## 安装
 
-`main` 分支目前处于实验阶段，建议安装稳定版本 `v0.1.0`（`063f81524e84b7ad40a203d4c7da6f92fcfd2e41`）。
-如果想体验实验性改动，跳过 `git checkout` 直接留在 `main` 构建即可。
+**macOS / Linux**（安装到 `~/.local/bin/cc-remote`，可通过 `CC_REMOTE_INSTALL_DIR` 覆盖）：
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/AkaraChen/cc-remote/main/installer.sh | sh
+```
+
+**Windows (PowerShell)**（安装到 `%LOCALAPPDATA%\cc-remote\bin\cc-remote.exe` 并自动加入用户 `PATH`，可通过 `CC_REMOTE_INSTALL_DIR` 覆盖）：
+
+```powershell
+irm https://raw.githubusercontent.com/AkaraChen/cc-remote/main/installer.ps1 | iex
+```
+
+重新运行同一条命令即可更新到最新版本。
+
+### 从源码构建
+
+如果需要从源码构建（需要 [Bun](https://bun.sh)）：
 
 ```sh
 git clone https://github.com/AkaraChen/cc-remote && cd cc-remote
-git checkout 063f81524e84b7ad40a203d4c7da6f92fcfd2e41 # v0.1.0
 bun install
 bun run compile    # 为当前机器构建二进制，输出到 dist/cc-remote
 bun link           # 把 cc-remote 加到 PATH，位于 ~/.bun/bin
 ```
 
 `bun run compile` 会根据当前机器选择对应的 `build:<os>-<arch>` 脚本。要一次构建所有平台
-（linux-x64、linux-arm64、darwin-arm64、windows-x64、windows-arm64），运行 `bun run build`，产物在 `dist/`。
+（`linux-x64`、`linux-arm64`、`darwin-arm64`、`darwin-x64`、`windows-x64`、`windows-arm64`），
+运行 `bun run build`，产物在 `dist/`。
 
 指定要用的主机，然后检查连接：
 
@@ -215,7 +230,7 @@ bun install
 bun test
 bun src/main.ts --host <your-server>     # 在 stdio 上提供 ACP
 bun run compile                   # dist/cc-remote，当前机器
-bun run build                     # dist/cc-remote-{linux-x64,linux-arm64,darwin-arm64,windows-x64,windows-arm64}
+bun run build                     # dist/cc-remote-{linux-x64,linux-arm64,darwin-arm64,darwin-x64,windows-x64,windows-arm64}
 ```
 
 `test/e2e/` 里有一个最小的 ACP 客户端和一个假的 ssh，它会在本机用独立的 `HOME` 运行"远端"那一侧。
