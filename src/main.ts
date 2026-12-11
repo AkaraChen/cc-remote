@@ -3,6 +3,10 @@ import acpPkg from "@agentclientprotocol/claude-agent-acp/package.json";
 import pkg from "../package.json";
 import { home, selfCmd, WINDOWS } from "./platform";
 
+const UPDATE_CMD = WINDOWS
+  ? "irm https://raw.githubusercontent.com/AkaraChen/cc-remote/main/installer.ps1 | iex"
+  : "curl -fsSL https://raw.githubusercontent.com/AkaraChen/cc-remote/main/installer.sh | sh";
+
 const USAGE = `Usage: cc-remote [--host <host>]
        cc-remote [--host <host>] --cli <claude arguments...>
        cc-remote [--host <host>] doctor
@@ -20,7 +24,10 @@ Point an ACP client (Zed, paseo, ...) at \`cc-remote --host <host>\`.
   -h, --help       print this help
 
   CC_REMOTE_SSH="ssh -p 2222"   ssh command to use, like rsync's RSYNC_RSH
-  CC_REMOTE_DAEMON=off          disable the optional server daemon`;
+  CC_REMOTE_DAEMON=off          disable the optional server daemon
+
+Update:
+  ${UPDATE_CMD}`;
 
 const MIN_CLAUDE = "2.1.248";
 function fail(message: string): never {

@@ -1,0 +1,68 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Verify package.json version matches tag
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PKG_VERSION="$(bun -p 'require("./package.json").version')"
+          echo "Tag version: ${TAG_VERSION}"
+          echo "package.json version: ${PKG_VERSION}"
+          if [ "${TAG_VERSION}" != "${PKG_VERSION}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match package.json version ${PKG_VERSION}"
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Typecheck
+        run: bunx tsc --noEmit
+
+      - name: Run tests
+        run: bun test
+
+      - name: Build all targets
+        run: bun run build
+
+      - name: Generate SHA256SUMS
+        run: |
+          cd dist
+          sha256sum \
+            cc-remote-linux-x64 \
+            cc-remote-linux-arm64 \
+            cc-remote-darwin-arm64 \
+            cc-remote-darwin-x64 \
+            cc-remote-windows-x64.exe \
+            cc-remote-windows-arm64.exe \
+            > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/cc-remote-linux-x64
+            dist/cc-remote-linux-arm64
+            dist/cc-remote-darwin-arm64
+            dist/cc-remote-darwin-x64
+            dist/cc-remote-windows-x64.exe
+            dist/cc-remote-windows-arm64.exe
+            dist/SHA256SUMS

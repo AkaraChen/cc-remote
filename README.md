@@ -61,27 +61,40 @@ Before you start, have these two in place:
 - **`claude` on the server is logged in.** Claude Code 2.1.248 or later, with a POSIX login shell.
   Run `claude` there once and log in, or use `cc-remote --cli auth login` after installing.
 
-On your machine you need [Bun](https://bun.sh) to build cc-remote. The binary it builds has no
-dependencies. It runs on macOS, Linux and Windows; on Windows it also needs the OpenSSH client
-that ships with Windows 10 and later.
+Pre-built binaries have no dependencies and run on macOS, Linux and Windows (only building from
+source requires [Bun](https://bun.sh)). On Windows, cc-remote also needs the OpenSSH client that
+ships with Windows 10 and later.
 
 ## Install
 
-`main` is currently experimental, so installing the stable `v0.1.0` release
-(`063f81524e84b7ad40a203d4c7da6f92fcfd2e41`) is recommended. If you want to try the experimental
-changes, skip the `git checkout` step and build directly from `main`.
+**macOS / Linux** (installs to `~/.local/bin/cc-remote`, override with `CC_REMOTE_INSTALL_DIR`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/AkaraChen/cc-remote/main/installer.sh | sh
+```
+
+**Windows (PowerShell)** (installs to `%LOCALAPPDATA%\cc-remote\bin\cc-remote.exe` and adds it to your user `PATH`, override with `CC_REMOTE_INSTALL_DIR`):
+
+```powershell
+irm https://raw.githubusercontent.com/AkaraChen/cc-remote/main/installer.ps1 | iex
+```
+
+Re-run the same command to update to the latest release.
+
+### Build from source
+
+If you prefer to build from source (requires [Bun](https://bun.sh)):
 
 ```sh
 git clone https://github.com/AkaraChen/cc-remote && cd cc-remote
-git checkout 063f81524e84b7ad40a203d4c7da6f92fcfd2e41 # v0.1.0
 bun install
 bun run compile    # builds the binary for this machine into dist/cc-remote
 bun link           # puts cc-remote on your PATH, in ~/.bun/bin
 ```
 
 `bun run compile` picks the `build:<os>-<arch>` script for the machine you run it on. To build
-every platform at once (linux-x64, linux-arm64, darwin-arm64, windows-x64, windows-arm64), run
-`bun run build`; the binaries land in `dist/`.
+every platform at once (`linux-x64`, `linux-arm64`, `darwin-arm64`, `darwin-x64`, `windows-x64`,
+`windows-arm64`), run `bun run build`; the binaries land in `dist/`.
 
 Tell it which host to use, then check the connection:
 
@@ -238,7 +251,7 @@ bun install
 bun test
 bun src/main.ts --host <your-server>     # speaks ACP on stdio
 bun run compile                   # dist/cc-remote, for this machine
-bun run build                     # dist/cc-remote-{linux-x64,linux-arm64,darwin-arm64,windows-x64,windows-arm64}
+bun run build                     # dist/cc-remote-{linux-x64,linux-arm64,darwin-arm64,darwin-x64,windows-x64,windows-arm64}
 ```
 
 `test/e2e/` has a minimal ACP client and a fake ssh, which runs the "remote" side on this machine
