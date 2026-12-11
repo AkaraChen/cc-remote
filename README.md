@@ -22,49 +22,6 @@ It's an [ACP](https://agentclientprotocol.com) agent, so it plugs straight into
  └───────────────────────────────┘          └─────────────────────────┘
 ```
 
-## Why
-
-- **Your Claude login lives somewhere else.** A dev box, a work server, a machine in a
-  region where Claude is available. Log in once there and use it from every computer you own.
-- **Your code stays local.** Unlike ssh-ing into the server and running `claude` there, the
-  files being edited and the commands being run are the ones on your machine, with your
-  dependencies, your git config and your build tools.
-- **Your local MCP servers come along.** The ones your editor passes and the ones in your local
-  Claude Code config run on your machine, OAuth logins included.
-- **Nothing to set up on the server.** No daemon, no port, no agent to install. If `ssh <your-server>
-  claude --version` works, cc-remote works.
-- **One binary locally, on macOS, Linux and Windows.** No `claude` install and no Claude login
-  on your machine.
-- **It's real Claude Code.** cc-remote is
-  [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp), the ACP adapter
-  for Claude Code, with one change: the `claude` it starts runs on the server. Sessions,
-  permission prompts, modes, models, forks and diffs all work the way they do in
-  claude-agent-acp.
-
-## What runs where
-
-| Runs on your machine | Runs on the server |
-|---|---|
-| Read, Write, Edit, NotebookEdit, Bash (PowerShell on Windows), Glob, Grep | The model, the system prompt, the session |
-| The MCP servers your ACP client brings, and those in your local Claude Code config | Web search, subagents, skills |
-| Your `CLAUDE.md` files, git status, environment | The server's own settings and MCP servers |
-
-## Requirements
-
-Throughout this README, `<your-server>` stands for your server: replace it with anything `ssh`
-accepts, such as a hostname, `user@host`, or a `Host` alias from `~/.ssh/config`.
-
-Before you start, have these two in place:
-
-- **ssh to the server works.** `ssh <your-server>` logs you in without a password prompt (use a key, and
-  put ports, users and jump hosts in `~/.ssh/config`).
-- **`claude` on the server is logged in.** Claude Code 2.1.248 or later, with a POSIX login shell.
-  Run `claude` there once and log in, or use `cc-remote --cli auth login` after installing.
-
-Pre-built binaries have no dependencies and run on macOS, Linux and Windows (only building from
-source requires [Bun](https://bun.sh)). On Windows, cc-remote also needs the OpenSSH client that
-ships with Windows 10 and later.
-
 ## Install
 
 **macOS / Linux** (installs to `~/.local/bin/cc-remote`, override with `CC_REMOTE_INSTALL_DIR`):
@@ -114,6 +71,49 @@ export CC_REMOTE_SSH="ssh -p 2222 -i ~/.ssh/id_ed25519"
 ```
 
 If the server isn't logged in yet, run `cc-remote --cli auth login`.
+
+## Why
+
+- **Your Claude login lives somewhere else.** A dev box, a work server, a machine in a
+  region where Claude is available. Log in once there and use it from every computer you own.
+- **Your code stays local.** Unlike ssh-ing into the server and running `claude` there, the
+  files being edited and the commands being run are the ones on your machine, with your
+  dependencies, your git config and your build tools.
+- **Your local MCP servers come along.** The ones your editor passes and the ones in your local
+  Claude Code config run on your machine, OAuth logins included.
+- **Nothing to set up on the server.** No daemon, no port, no agent to install. If `ssh <your-server>
+  claude --version` works, cc-remote works.
+- **One binary locally, on macOS, Linux and Windows.** No `claude` install and no Claude login
+  on your machine.
+- **It's real Claude Code.** cc-remote is
+  [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp), the ACP adapter
+  for Claude Code, with one change: the `claude` it starts runs on the server. Sessions,
+  permission prompts, modes, models, forks and diffs all work the way they do in
+  claude-agent-acp.
+
+## What runs where
+
+| Runs on your machine | Runs on the server |
+|---|---|
+| Read, Write, Edit, NotebookEdit, Bash (PowerShell on Windows), Glob, Grep | The model, the system prompt, the session |
+| The MCP servers your ACP client brings, and those in your local Claude Code config | Web search, subagents, skills |
+| Your `CLAUDE.md` files, git status, environment | The server's own settings and MCP servers |
+
+## Requirements
+
+Throughout this README, `<your-server>` stands for your server: replace it with anything `ssh`
+accepts, such as a hostname, `user@host`, or a `Host` alias from `~/.ssh/config`.
+
+Before you start, have these two in place:
+
+- **ssh to the server works.** `ssh <your-server>` logs you in without a password prompt (use a key, and
+  put ports, users and jump hosts in `~/.ssh/config`).
+- **`claude` on the server is logged in.** Claude Code 2.1.248 or later, with a POSIX login shell.
+  Run `claude` there once and log in, or use `cc-remote --cli auth login` after installing.
+
+Pre-built binaries have no dependencies and run on macOS, Linux and Windows (only building from
+source requires [Bun](https://bun.sh)). On Windows, cc-remote also needs the OpenSSH client that
+ships with Windows 10 and later.
 
 ## Use
 

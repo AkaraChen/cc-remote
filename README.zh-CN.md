@@ -21,43 +21,6 @@ cc-remote 让 Claude Code 跑在一台你能 ssh 上去的服务器上，而它�
  └───────────────────────────────┘          └─────────────────────────┘
 ```
 
-## 为什么用它
-
-- **Claude 登录在别的机器上。** 开发机、公司服务器、某个能用 Claude 的地区的主机。
-  在那里登录一次，你所有的电脑都能用。
-- **代码留在本地。** 和 ssh 上去直接跑 `claude` 不同，被编辑的文件、被执行的命令都在你本机，
-  用的是你本机的依赖、git 配置和构建工具。
-- **本地的 MCP 服务器照样能用。** 编辑器传来的、以及本地 Claude Code 配置里的 MCP 服务器都在本机运行，
-  需要 OAuth 登录的也支持。
-- **服务器上什么都不用装。** 没有守护进程，不开端口，不装 agent。
-  只要 `ssh <your-server> claude --version` 能跑通，cc-remote 就能用。
-- **本机只需一个二进制，支持 macOS、Linux 和 Windows。** 本机不需要安装 `claude`，也不需要登录 Claude。
-- **就是原汁原味的 Claude Code。** cc-remote 就是 Claude Code 的 ACP 适配器
-  [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp)，只改了一处：
-  它启动的 `claude` 跑在服务器上。会话、权限确认、模式、模型、fork 和 diff 都和 claude-agent-acp 一样工作。
-
-## 什么在哪里运行
-
-| 在本机运行 | 在服务器运行 |
-|---|---|
-| Read、Write、Edit、NotebookEdit、Bash（Windows 上为 PowerShell）、Glob、Grep | 模型、系统提示词、会话 |
-| ACP 客户端带来的 MCP 服务器，以及本地 Claude Code 配置里的 MCP 服务器 | 网页搜索、子代理、skills |
-| 你的 `CLAUDE.md` 文件、git 状态、环境信息 | 服务器自己的设置和 MCP 服务器 |
-
-## 前置条件
-
-本文中的 `<your-server>` 指你的服务器，请替换成任何 `ssh` 接受的写法，比如主机名、`user@host`，
-或 `~/.ssh/config` 里的 `Host` 别名。
-
-开始之前，先准备好这两样：
-
-- **能 ssh 到服务器。** `ssh <your-server>` 能免密登录（用密钥，端口、用户名和跳板机写进 `~/.ssh/config`）。
-- **服务器上的 `claude` 已登录。** Claude Code 2.1.248 或更新版本，登录 shell 为 POSIX shell。
-  在服务器上运行一次 `claude` 并登录，或者装好 cc-remote 后用 `cc-remote --cli auth login`。
-
-预编译的二进制没有任何依赖，支持 macOS、Linux 和 Windows（仅从源码构建时需要 [Bun](https://bun.sh)）；
-Windows 上还需要 Windows 10 及以上自带的 OpenSSH 客户端。
-
 ## 安装
 
 **macOS / Linux**（安装到 `~/.local/bin/cc-remote`，可通过 `CC_REMOTE_INSTALL_DIR` 覆盖）：
@@ -106,6 +69,43 @@ export CC_REMOTE_SSH="ssh -p 2222 -i ~/.ssh/id_ed25519"
 ```
 
 如果服务器还没登录，运行 `cc-remote --cli auth login`。
+
+## 为什么用它
+
+- **Claude 登录在别的机器上。** 开发机、公司服务器、某个能用 Claude 的地区的主机。
+  在那里登录一次，你所有的电脑都能用。
+- **代码留在本地。** 和 ssh 上去直接跑 `claude` 不同，被编辑的文件、被执行的命令都在你本机，
+  用的是你本机的依赖、git 配置和构建工具。
+- **本地的 MCP 服务器照样能用。** 编辑器传来的、以及本地 Claude Code 配置里的 MCP 服务器都在本机运行，
+  需要 OAuth 登录的也支持。
+- **服务器上什么都不用装。** 没有守护进程，不开端口，不装 agent。
+  只要 `ssh <your-server> claude --version` 能跑通，cc-remote 就能用。
+- **本机只需一个二进制，支持 macOS、Linux 和 Windows。** 本机不需要安装 `claude`，也不需要登录 Claude。
+- **就是原汁原味的 Claude Code。** cc-remote 就是 Claude Code 的 ACP 适配器
+  [claude-agent-acp](https://github.com/agentclientprotocol/claude-agent-acp)，只改了一处：
+  它启动的 `claude` 跑在服务器上。会话、权限确认、模式、模型、fork 和 diff 都和 claude-agent-acp 一样工作。
+
+## 什么在哪里运行
+
+| 在本机运行 | 在服务器运行 |
+|---|---|
+| Read、Write、Edit、NotebookEdit、Bash（Windows 上为 PowerShell）、Glob、Grep | 模型、系统提示词、会话 |
+| ACP 客户端带来的 MCP 服务器，以及本地 Claude Code 配置里的 MCP 服务器 | 网页搜索、子代理、skills |
+| 你的 `CLAUDE.md` 文件、git 状态、环境信息 | 服务器自己的设置和 MCP 服务器 |
+
+## 前置条件
+
+本文中的 `<your-server>` 指你的服务器，请替换成任何 `ssh` 接受的写法，比如主机名、`user@host`，
+或 `~/.ssh/config` 里的 `Host` 别名。
+
+开始之前，先准备好这两样：
+
+- **能 ssh 到服务器。** `ssh <your-server>` 能免密登录（用密钥，端口、用户名和跳板机写进 `~/.ssh/config`）。
+- **服务器上的 `claude` 已登录。** Claude Code 2.1.248 或更新版本，登录 shell 为 POSIX shell。
+  在服务器上运行一次 `claude` 并登录，或者装好 cc-remote 后用 `cc-remote --cli auth login`。
+
+预编译的二进制没有任何依赖，支持 macOS、Linux 和 Windows（仅从源码构建时需要 [Bun](https://bun.sh)）；
+Windows 上还需要 Windows 10 及以上自带的 OpenSSH 客户端。
 
 ## 使用
 
