@@ -81,9 +81,9 @@ async function serve(target: string) {
     if (rest[0]?.code !== "CLAUDE_SDK_CAN_USE_TOOL_SHADOWED") emitWarning(w, ...(rest as []));
   }) as typeof process.emitWarning;
 
-  const [{ chmodSync, mkdirSync, writeFileSync }, { tmpdir, userInfo }, { join }, { setQueryOptionsTransform }, { acpProtocolsFromEnv, serveAcp }, { remote }, { killAll }, { quote }] = await Promise.all([
+  const [{ chmodSync, mkdirSync, writeFileSync }, { tmpdir, userInfo }, { join }, { acpProtocolsFromEnv, serveAcp, setQueryOptionsTransform }, { remote }, { killAll }, { quote }] = await Promise.all([
     import("node:fs"), import("node:os"), import("node:path"),
-    import("@agentclientprotocol/claude-agent-acp"), import("@agentclientprotocol/claude-agent-acp/dist/serve.js"),
+    import("@agentclientprotocol/claude-agent-acp"),
     import("./options"), import("./tools"), import("./wire"),
   ]);
 

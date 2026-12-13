@@ -19,7 +19,7 @@ const PNG_1X1 = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUl
 const runRoot = mkdtempSync(join(tmpdir(), "cc-remote-acp-parity-"));
 const binDir = join(runRoot, "bin");
 mkdirSync(binDir, { recursive: true });
-writeFileSync(join(binDir, "npm"), '#!/bin/sh\necho "npm-test-ok $*"\n');
+writeFileSync(join(binDir, "npm"), '#!/bin/sh\nif [ "$1" = "fail" ]; then echo "FAIL v2"; exit 1; fi\necho "npm-test-ok $*"\n');
 chmodSync(join(binDir, "npm"), 0o755);
 
 const daemonHomes: string[] = [];
@@ -73,6 +73,7 @@ type StepSpec = {
 };
 type TrajectorySpec = {
   name: string;
+  protocolVersion?: 1 | 2;
   chunkDelayMs?: number;
   permissionMode: "bypassPermissions" | "default";
   clientCapabilities: Record<string, unknown>;
@@ -295,6 +296,7 @@ exec ${JSON.stringify(FAKESSH)} "$@"
   let killedTrigger = false;
   const pending = new Map<number, (r: any) => void>();
   const rawEvents: any[] = [];
+  let onIdleUpdate: ((u: any) => void) | undefined;
   const send = (m: object) => {
     if (child.stdin?.writable) child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\n");
   };
@@ -330,7 +332,16 @@ exec ${JSON.stringify(FAKESSH)} "$@"
     }
     if (m.method === "session/update") {
       const u = m.params?.update;
-      if (u?.sessionUpdate === "tool_call" || u?.sessionUpdate === "tool_call_update" || u?.sessionUpdate === "agent_message_chunk") {
+      if (u?.sessionUpdate === "state_update" && u.state === "idle") {
+        onIdleUpdate?.(u);
+      }
+      if (
+        u?.sessionUpdate === "tool_call" ||
+        u?.sessionUpdate === "tool_call_update" ||
+        u?.sessionUpdate === "agent_message_chunk" ||
+        u?.sessionUpdate === "terminal_update" ||
+        u?.sessionUpdate === "terminal_output_chunk"
+      ) {
         rawEvents.push({ type: "update", sessionId: m.params.sessionId, update: u });
         spec.onTrackUpdate?.({
           track,
@@ -352,11 +363,21 @@ exec ${JSON.stringify(FAKESSH)} "$@"
   });
 
   try {
-    const init = await call("initialize", { protocolVersion: 1, clientCapabilities: spec.clientCapabilities });
+    const proto = spec.protocolVersion ?? 1;
+    const init = await call(
+      "initialize",
+      proto === 2
+        ? { protocolVersion: 2, info: { name: "acp-parity", version: "1.0.0" }, capabilities: spec.clientCapabilities }
+        : { protocolVersion: 1, clientCapabilities: spec.clientCapabilities },
+    );
     assert(!init.error, `${tag} initialize error: ${JSON.stringify(init.error)}`);
+    if (proto === 2) assert(init.result?.protocolVersion === 2, `${tag} expected protocolVersion 2, got ${JSON.stringify(init.result)}`);
     const sess = await call("session/new", {
       cwd: ws,
       mcpServers: [],
+      ...(proto === 2
+        ? { configOptions: [{ configId: "mode", type: "id", value: spec.permissionMode }] }
+        : {}),
       _meta: {
         claudeCode: {
           options: {
@@ -367,15 +388,37 @@ exec ${JSON.stringify(FAKESSH)} "$@"
       },
     });
     assert(!sess.error && sess.result?.sessionId, `${tag} session/new error: ${JSON.stringify(sess.error)}`);
-    if (spec.permissionMode !== "default") {
+    if (proto === 1) {
       const modeRes = await call("session/set_mode", { sessionId: sess.result.sessionId, modeId: spec.permissionMode });
       assert(!modeRes.error, `${tag} session/set_mode error: ${JSON.stringify(modeRes.error)}`);
     }
+    const idleDone = proto === 2
+      ? new Promise<void>((resolve, reject) => {
+          const t = setTimeout(() => {
+            onIdleUpdate = undefined;
+            const stderrTail = existsSync(stderrLog) ? readFileSync(stderrLog, "utf8").slice(-1500) : "";
+            reject(new Error(`${tag} timeout waiting for v2 state_update idle. stderr:\n${stderrTail}`));
+          }, 30_000);
+          onIdleUpdate = (u) => {
+            clearTimeout(t);
+            onIdleUpdate = undefined;
+            if (u.stopReason && u.stopReason !== "end_turn") {
+              reject(new Error(`${tag} v2 turn ended with stopReason=${u.stopReason}: ${JSON.stringify(u.error ?? u)}`));
+            } else {
+              resolve();
+            }
+          };
+        })
+      : Promise.resolve();
     const promptRes = await call("session/prompt", {
       sessionId: sess.result.sessionId,
       prompt: [{ type: "text", text: spec.prompt }],
     }, 30_000);
     assert(!promptRes.error, `${tag} session/prompt error: ${JSON.stringify(promptRes.error)}`);
+    await idleDone;
+    if (proto === 2) {
+      await call("session/close", { sessionId: sess.result.sessionId }, 5_000).catch(() => {});
+    }
 
     // Check internal cc server hidden via authenticate/mcp_status? We also verify no cc/mcp leak in rawEvents.
     spec.assertTrack?.({ track, rawEvents, sshPidLog });
@@ -391,12 +434,19 @@ exec ${JSON.stringify(FAKESSH)} "$@"
   } finally {
     rl.close();
     try { child.stdin?.end(); } catch {}
-    if (child.pid) killGroup(child.pid);
     await new Promise<void>((res) => {
+      if (child.exitCode !== null || child.signalCode !== null) return res();
       const t = setTimeout(res, 1500);
       child.once("exit", () => { clearTimeout(t); res(); });
-      if (child.exitCode !== null || child.signalCode !== null) { clearTimeout(t); res(); }
     });
+    if (child.pid && child.exitCode === null && child.signalCode === null) {
+      killGroup(child.pid);
+      await new Promise<void>((res) => {
+        if (child.exitCode !== null || child.signalCode !== null) return res();
+        const t = setTimeout(res, 1000);
+        child.once("exit", () => { clearTimeout(t); res(); });
+      });
+    }
     if (fakeHostHome && existsSync(join(fakeHostHome, ".cc-remote/daemon.sock"))) {
       await runCli(fakeHostHome, ["daemon", "stop"], commonEnv).catch(() => {});
     }
@@ -508,6 +558,13 @@ function normalizeEvents(rawEvents: any[], ws: string, ext: string) {
       continue;
     }
     const u = normValue(ev.update);
+    if (u.sessionUpdate === "terminal_update" && typeof u.output?.data === "string") {
+      const decoded = Buffer.from(u.output.data, "base64").toString("utf8");
+      u.output.data = Buffer.from(normStr(decoded), "utf8").toString("base64");
+    } else if (u.sessionUpdate === "terminal_output_chunk" && typeof u.data === "string") {
+      const decoded = Buffer.from(u.data, "base64").toString("utf8");
+      u.data = Buffer.from(normStr(decoded), "utf8").toString("base64");
+    }
     if (u.sessionUpdate === "agent_message_chunk") {
       const prev = out.at(-1);
       if (prev?.type === "agent_text") prev.text += u.content?.text ?? "";
@@ -517,15 +574,32 @@ function normalizeEvents(rawEvents: any[], ws: string, ext: string) {
     // Collapse intermediate partial input_json_delta updates that repeat the same toolCallId before completion
     if (
       u.sessionUpdate === "tool_call_update" &&
+      u.rawInput !== undefined &&
       !u.status &&
       !u.content &&
       !u._meta?.terminal_output &&
       !u._meta?.terminal_output_delta &&
       !u._meta?.claudeCode?.toolResponse
     ) {
-      const prev = out.at(-1);
-      if (prev?.type === "update" && prev.update.sessionUpdate === "tool_call_update" && prev.update.toolCallId === u.toolCallId && !prev.update.status && !prev.update.content && !prev.update._meta?.claudeCode?.toolResponse) {
-        prev.update = u;
+      let prev: any;
+      for (let i = out.length - 1; i >= 0; i--) {
+        const item = out[i];
+        const tcId = item?.type === "update" ? item.update.toolCallId
+          : item?.type === "permission" ? (item.params?.toolCall?.toolCallId ?? item.params?.subject?.toolCall?.toolCallId)
+          : undefined;
+        if (tcId === u.toolCallId) { prev = item; break; }
+      }
+      if (
+        prev?.type === "update" &&
+        prev.update.sessionUpdate === "tool_call_update" &&
+        prev.update.rawInput !== undefined &&
+        !prev.update.status &&
+        !prev.update.content &&
+        !prev.update._meta?.terminal_output &&
+        !prev.update._meta?.terminal_output_delta &&
+        !prev.update._meta?.claudeCode?.toolResponse
+      ) {
+        prev.update = { ...prev.update, ...u };
         continue;
       }
     }
@@ -801,6 +875,72 @@ const trajectories: TrajectorySpec[] = [
       }
     },
   },
+  {
+    name: "5. ACP v2 Read/Write/Edit/Bash + permissions",
+    protocolVersion: 2,
+    permissionMode: "default",
+    clientCapabilities: {},
+    setupFiles: (ws) => {
+      mkdirSync(join(ws, "src"), { recursive: true });
+      const lines = Array.from({ length: 10 }, (_, i) => `export const val${i + 1} = ${i + 1};`);
+      writeFileSync(join(ws, "src/mod.ts"), `${lines.join("\n")}\n`);
+      writeFileSync(join(ws, "existing.txt"), "before\nline2\n");
+    },
+    prompt: "Search, read, write, edit files, and run terminal commands in ACP v2.",
+    steps: [
+      {
+        id: "t5-s1",
+        calls: [
+          { name: "Glob", input: () => ({ pattern: "src/*.ts" }) },
+          { name: "Grep", input: ({ ws }) => ({ pattern: "val5", path: join(ws, "src"), output_mode: "content" }) },
+          { name: "Read", input: ({ ws }) => ({ file_path: join(ws, "src/mod.ts"), offset: 2, limit: 4 }) },
+        ],
+      },
+      {
+        id: "t5-s2",
+        hasToolResult: true,
+        calls: [
+          { name: "Write", input: ({ ws }) => ({ file_path: join(ws, "created.ts"), content: "export const created = 1;\n" }) },
+          { name: "Write", input: ({ ws }) => ({ file_path: join(ws, "existing.txt"), content: "after\nline2\n" }) },
+        ],
+      },
+      {
+        id: "t5-s3",
+        hasToolResult: true,
+        calls: [
+          { name: "Edit", input: ({ ws }) => ({ file_path: join(ws, "src/mod.ts"), old_string: "export const val5 = 5;", new_string: "export const val5 = 50;" }) },
+        ],
+      },
+      {
+        id: "t5-s4",
+        hasToolResult: true,
+        calls: [
+          { name: "Bash", input: () => ({ command: "npm fail", description: "Failing v2 command" }) },
+          { name: "Bash", input: () => ({ command: "npm test", description: "Passing v2 command" }) },
+        ],
+      },
+      { id: "t5-s5", hasToolResult: true, text: "Trajectory 5 (ACP v2) complete." },
+    ],
+    onPermission: (params) => {
+      const title = String(params.toolCall?.title ?? params.subject?.toolCall?.title ?? params.title ?? "");
+      assert(title.length > 0, `Expected permission prompt title in ${JSON.stringify(params)}`);
+      return params.options.find((o: any) => o.optionId === "allow-once")?.optionId ?? params.options[0].optionId;
+    },
+    assertTrack: ({ track, rawEvents }) => {
+      const updates = rawEvents.filter((e) => e.type === "update").map((e) => e.update);
+      const perms = rawEvents.filter((e) => e.type === "permission").map((e) => e.params);
+      assert(perms.length === 5, `${track}: expected 5 v2 permission prompts (2x Write, Edit, 2x Bash), got ${perms.length}: ${JSON.stringify(perms.map((p) => p.title))}`);
+      assert(perms.every((p) => p.subject?.type === "tool_call" && p.subject.toolCall?.toolCallId), `${track}: expected v2 permission subject.toolCall`);
+      const globCall = updates.find((u) => u.name === "Glob");
+      assert(globCall && updates.some((u) => u.toolCallId === globCall.toolCallId && u.title === "Find src/*.ts"), `${track}: expected plain-text v2 Glob title without backticks`);
+      const v2Diffs = updates.filter((u) => Array.isArray(u.content) && u.content.some((c: any) => c.type === "diff" && Array.isArray(c.changes) && c.patch?.format === "git_patch"));
+      assert(v2Diffs.length >= 3, `${track}: expected v2 git_patch diffs for Write/Edit, got ${v2Diffs.length}`);
+      const editCall = updates.find((u) => u.name === "Edit");
+      assert(editCall && updates.some((u) => u.toolCallId === editCall.toolCallId && u.locations?.some((l: any) => l.line > 1)), `${track}: expected Edit PostToolUse update with locations[].line > 1`);
+      const exits = updates.filter((u) => u.sessionUpdate === "terminal_update" && u.exitStatus).map((u) => u.exitStatus.exitCode);
+      assert(exits.includes(1) && exits.includes(0), `${track}: expected v2 terminal_update exit codes 1 and 0, got ${JSON.stringify(exits)}`);
+    },
+  },
 ];
 
 async function runDifferential(spec: TrajectorySpec, caps = spec.clientCapabilities, variantTag = "std") {
@@ -815,12 +955,12 @@ async function runDifferential(spec: TrajectorySpec, caps = spec.clientCapabilit
   // 1) Ordered sequence of tool_call creations, permissions, and agent_text chunks
   // 2) Exact ordered update sequence per toolCallId (avoids false diffs from async completion order of concurrent tools)
   const orderedFrame = (arr: any[]) =>
-    arr.filter((e) => e.type !== "update" || e.update.sessionUpdate === "tool_call");
+    arr.filter((e) => e.type !== "update" || e.update.sessionUpdate === "tool_call" || typeof e.update.name === "string");
   const groupByTc = (arr: any[]) => {
     const m = new Map<string, any[]>();
     for (const item of arr) {
-      const key = item.type === "update" ? (item.update.toolCallId ?? "other")
-        : item.type === "permission" ? `perm:${item.params?.toolCall?.toolCallId ?? "none"}`
+      const key = item.type === "update" ? (item.update.toolCallId ?? item.update.terminalId ?? "other")
+        : item.type === "permission" ? `perm:${item.params?.toolCall?.toolCallId ?? item.params?.subject?.toolCall?.toolCallId ?? "none"}`
         : item.type;
       (m.get(key) ?? m.set(key, []).get(key)!).push(item);
     }
@@ -851,6 +991,7 @@ try {
   await runDifferential(trajectories[2]!, STANDARD_CAPS, "std");
   await runDifferential(trajectories[2]!, AIR_CAPS, "air");
   await runDifferential(trajectories[3]!);
+  await runDifferential(trajectories[4]!, {}, "v2");
 
   // Verify zero surviving daemon, agent, or ssh child processes and zero /proc references to runRoot.
   await Bun.sleep(100);
@@ -866,22 +1007,30 @@ try {
   assert(leakedAgents.length === 0, `Leaked agent PIDs: ${leakedAgents.join(", ")}`);
 
   if (process.platform === "linux" && existsSync("/proc")) {
-    const survivors: string[] = [];
-    for (const entry of readdirSync("/proc")) {
-      if (!/^\d+$/.test(entry)) continue;
-      const pid = Number(entry);
-      if (pid === process.pid) continue;
-      try {
-        const cmdline = readFileSync(`/proc/${pid}/cmdline`, "utf8");
-        const environ = readFileSync(`/proc/${pid}/environ`, "utf8");
-        if (cmdline.includes(runRoot) || environ.includes(runRoot)) {
-          survivors.push(`${pid}:${cmdline.replaceAll("\0", " ").trim()}`);
-        }
-      } catch {}
+    const findSurvivors = () => {
+      const found: string[] = [];
+      for (const entry of readdirSync("/proc")) {
+        if (!/^\d+$/.test(entry)) continue;
+        const pid = Number(entry);
+        if (pid === process.pid) continue;
+        try {
+          const cmdline = readFileSync(`/proc/${pid}/cmdline`, "utf8");
+          const environ = readFileSync(`/proc/${pid}/environ`, "utf8");
+          if (cmdline.includes(runRoot) || environ.includes(runRoot)) {
+            found.push(`${pid}:${cmdline.replaceAll("\0", " ").trim()}`);
+          }
+        } catch {}
+      }
+      return found;
+    };
+    let survivors = findSurvivors();
+    for (const deadline = Date.now() + 3500; survivors.length > 0 && Date.now() < deadline; ) {
+      await Bun.sleep(50);
+      survivors = findSurvivors();
     }
     assert(survivors.length === 0, `Surviving processes referencing ${runRoot}: ${survivors.join("; ")}`);
   }
-  console.log("PASS 5. zero leftover daemon/claude/ssh processes");
+  console.log("PASS 6. zero leftover daemon/claude/ssh processes");
 } finally {
   adapter.stop(true);
   await emu.close();
