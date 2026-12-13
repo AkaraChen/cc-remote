@@ -7,6 +7,7 @@ import { channel } from "./channel";
 import { home, WINDOWS } from "./platform";
 import { proxy } from "./proxy";
 import { localTranscript } from "./sessions";
+import type { ToolStash } from "./tools";
 import { quote, REMOTE_PATH } from "./wire";
 
 export { quote, REMOTE_PATH };
@@ -167,7 +168,7 @@ export async function probeHost(host: string, fresh = false, timeoutMs = 4000, w
 }
 
 /** Spawns claude on the remote host over ssh (via daemon channel or direct ssh). */
-export function spawner(host: string, cwd: string, env: Record<string, string>, useDaemon = false, uploadedResume?: string) {
+export function spawner(host: string, cwd: string, env: Record<string, string>, useDaemon = false, uploadedResume?: string, stash?: ToolStash) {
   return (options: SpawnOptions): SpawnedProcess => {
     const added = Object.fromEntries(Object.entries(options.env).filter(
       (e): e is [string, string] => e[1] !== undefined && process.env[e[0]] !== e[1] && e[0] !== "CLAUDE_CONFIG_DIR",
@@ -183,10 +184,10 @@ export function spawner(host: string, cwd: string, env: Record<string, string>, 
       return proxy(channel({
         ssh: base, spawn: { argv: ["claude", ...options.args], cwd: hostDir(cwd), env: mergedEnv },
         signal: options.signal, onReject: () => invalidateProbeCache(host),
-      }), session);
+      }), session, stash);
     }
     const child = spawn(base[0]!, [...base.slice(1), remoteCommand(options.args, mergedEnv, cwd)], { stdio: ["pipe", "pipe", "pipe"], signal: options.signal, windowsHide: true });
     child.stderr!.on("data", (chunk) => process.stderr.write(chunk));
-    return proxy(child, session);
+    return proxy(child, session, stash);
   };
 }
