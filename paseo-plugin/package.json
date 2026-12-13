@@ -2,10 +2,12 @@
   "name": "paseo-plugin-cc-remote",
   "private": true,
   "version": "0.1.0",
+  "license": "MIT",
   "files": [
     "paseo-plugin.json",
     "OVERVIEW.md",
     "icon.svg",
+    "icon.png",
     "index.client.tsx",
     "index.server.ts",
     "client/",

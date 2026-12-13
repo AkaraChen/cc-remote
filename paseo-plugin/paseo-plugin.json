@@ -1,5 +1,8 @@
 {
   "id": "cc-remote",
+  "name": "cc-remote",
+  "description": "Claude Code on a remote host over SSH, with local files, shell, and MCP tools.",
+  "icon": "icon.png",
   "requirements": {
     "paseo": ">=0.10.3"
   }
