@@ -1,8 +1,9 @@
+import type { FileEditOutput } from "@anthropic-ai/claude-agent-sdk/sdk-tools";
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import { strip, widenMatcher } from "../src/names";
 import { commandPrefix, rewriter, type Session } from "../src/proxy";
-import type { ToolStash } from "../src/tools";
+import type { LocalReadOutput, ToolStash } from "../src/tools";
 import { projectKey, projectsDir } from "../src/sessions";
 import { quote, remoteCommand, rsh } from "../src/ssh";
 
@@ -208,12 +209,12 @@ describe("rewriter", () => {
       request: { subtype: "mcp_message", server_name: "cc", message: { jsonrpc: "2.0", id: 103, method: "tools/call", params: { name: "Read", arguments: { file_path: "/work/app/a.ts", offset: 1, limit: 2 } } } },
     }), () => {});
 
-    const s1 = { type: "text", file: { filePath: "/work/app/a.ts", content: "a1\na2", numLines: 2, startLine: 1, totalLines: 2 } };
-    const s2 = { type: "text", file: { filePath: "/work/app/b.ts", content: "b5", numLines: 1, startLine: 5, totalLines: 10 } };
-    const s3 = { type: "text", file: { filePath: "/work/app/a.ts", content: "a1-dup\na2-dup", numLines: 2, startLine: 1, totalLines: 2 } };
-    stash.set("101", s1);
-    stash.set("102", s2);
-    stash.set("103", s3);
+    const s1: LocalReadOutput = { type: "text", file: { filePath: "/work/app/a.ts", content: "a1\na2", numLines: 2, startLine: 1, totalLines: 2 } };
+    const s2: LocalReadOutput = { type: "text", file: { filePath: "/work/app/b.ts", content: "b5", numLines: 1, startLine: 5, totalLines: 10 } };
+    const s3: LocalReadOutput = { type: "text", file: { filePath: "/work/app/a.ts", content: "a1-dup\na2-dup", numLines: 2, startLine: 1, totalLines: 2 } };
+    stash.set("101", { tool: "Read", output: s1 });
+    stash.set("102", { tool: "Read", output: s2 });
+    stash.set("103", { tool: "Read", output: s3 });
 
     const hook2 = JSON.parse(r.outbound(JSON.stringify({
       type: "control_request",
@@ -269,8 +270,8 @@ describe("rewriter", () => {
       request_id: "cm",
       request: { subtype: "mcp_message", server_name: "cc", message: { jsonrpc: "2.0", id: 201, method: "tools/call", params: { name: "Edit", arguments: { file_path: "/work/app/a.ts", old_string: "a", new_string: "b" } } } },
     }), () => {});
-    const st = { filePath: "/work/app/a.ts", oldString: "a", newString: "b", originalFile: "a", structuredPatch: [], userModified: false, replaceAll: false };
-    stash.set("201", st);
+    const st: FileEditOutput = { filePath: "/work/app/a.ts", oldString: "a", newString: "b", originalFile: "a", structuredPatch: [], userModified: false, replaceAll: false };
+    stash.set("201", { tool: "Edit", output: st });
     const hook = JSON.parse(r.outbound(JSON.stringify({
       type: "control_request",
       request_id: "he",

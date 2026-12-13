@@ -1,10 +1,24 @@
-import type { SpawnedProcess } from "@anthropic-ai/claude-agent-sdk";
+import type {
+  McpServerStatus,
+  PermissionMode,
+  PermissionResult,
+  PermissionUpdate,
+  SDKAssistantMessage,
+  SDKControlRequest,
+  SDKControlResponse,
+  SDKMessage,
+  SDKUserMessage,
+  SessionStoreEntry,
+  SpawnedProcess,
+} from "@anthropic-ai/claude-agent-sdk";
+import type { CallToolRequestParams, JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { PassThrough, type Readable, type Writable } from "node:stream";
+import { stableHash } from "stable-hash";
 import { EDITS, LOCAL, PREFIX, READS, strip } from "./names";
 import { SHELL } from "./platform";
 import { projectKey, projectsDir } from "./sessions";
-import type { ToolStash } from "./tools";
+import type { NotebookCellResult, StashedResult, ToolStash } from "./tools";
 import { createLineParser } from "./wire";
 
 type Listener = (event: "exit" | "error", listener: (...args: any[]) => void) => unknown;
@@ -16,7 +30,12 @@ export type SpawnLike = {
   sendLine?: (line: string) => void;
   onLine?: (cb: (line: string) => void, onFlush: () => void, onEnd: () => void) => void;
 };
-export type Session = { cwd: string; hostDir: string; mode: string };
+export type Session = { cwd: string; hostDir: string; mode: PermissionMode | (string & {}) };
+
+/** Suffix appended by native Claude CLI when the modified file already exists in context. */
+const IN_CONTEXT_NOTE = " (file state is current in your context — no need to Read it back)";
+/** Internal local-tool MCP bridge name hidden from `system.init` and `mcp_status`. */
+const BRIDGE_SERVER = "cc";
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const jsonText = (s: string) => JSON.stringify(s).slice(1, -1);
@@ -34,28 +53,53 @@ export function commandPrefix(command: string): string | undefined {
 const approved = (cwd: string, command: string) =>
   !COMPOUND.test(command) && [...(bashRules.get(cwd) ?? [])].some((p) => command.trim() === p || command.trim().startsWith(`${p} `));
 
-const REWRITE_MARKERS = ['"mcp_servers"', '"mcpServers"', '"tool_use"', '"mcp_message"', '"hook_callback"', '"can_use_tool"', '"tool_result"', '"transcript_mirror"'];
-const STREAM_EVENT = /"type"\s*:\s*"stream_event"/;
-const MCP_LABEL = /(?:^cc\s*[-:/]|\(MCP\))/i;
-const MAX_RESOLVED = 1024;
+type UserMessage = Extract<SDKUserMessage["message"], { role: "user" }>;
+type UserBlock = Exclude<UserMessage["content"], string>[number];
+type ToolResultBlock = Extract<UserBlock, { type: "tool_result" }>;
+type ToolResultContent = ToolResultBlock["content"];
+type ToolResultContentBlock = Exclude<NonNullable<ToolResultContent>, string>[number];
+type ToolResultImageBlock = Extract<ToolResultContentBlock, { type: "image" }>;
 
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== "object") return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map((v) => (v === undefined ? "null" : canonicalJson(v))).join(",")}]`;
-  const obj = value as Record<string, unknown>;
-  const keys = Object.keys(obj).filter((k) => obj[k] !== undefined).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(",")}}`;
+type CanUseToolRequest = Extract<SDKControlRequest["request"], { subtype: "can_use_tool" }>;
+type McpMessageRequest = Extract<SDKControlRequest["request"], { subtype: "mcp_message" }>;
+type HookCallbackRequest = Extract<SDKControlRequest["request"], { subtype: "hook_callback" }>;
+
+/** Internal CLI `transcript_mirror` frame whose entries follow `SessionStoreEntry` + `SDKUserMessage` layout. */
+type TranscriptMirrorFrame = {
+  type: "transcript_mirror";
+  filePath?: string;
+  entries?: (SessionStoreEntry & Partial<Pick<SDKUserMessage, "message">> & { toolUseResult?: StashedResult["output"] | unknown })[];
+};
+
+type OutboundFrame = SDKMessage | SDKControlRequest | SDKControlResponse | TranscriptMirrorFrame;
+type InboundFrame = SDKControlRequest | SDKControlResponse;
+type PendingToolUse = { id: string; name: string; inputHash: string };
+
+const firstTextBlock = (content: ToolResultContent): string | undefined =>
+  Array.isArray(content) && content.length === 1 && content[0]?.type === "text" ? content[0].text : undefined;
+
+/** Formats stashed notebook cell metadata into the model-facing `<cell>` text + image blocks emitted by native `Read`. */
+function formatNotebookContent(cells: NotebookCellResult[], existing: ToolResultContent): ToolResultContentBlock[] {
+  const images = Array.isArray(existing) ? existing.filter((b): b is ToolResultImageBlock => b.type === "image") : [];
+  const text = cells
+    .map((cell) => {
+      const header = cell.cellType === "code"
+        ? `<cell id="${cell.cell_id}">`
+        : `<cell id="${cell.cell_id}"><cell_type>${cell.cellType}</cell_type>`;
+      const outputs = (cell.outputs ?? [])
+        .map((o) => (o.text !== undefined ? `\n\n${o.text}` : ""))
+        .join("");
+      return `${header}${cell.source}</cell id="${cell.cell_id}">${outputs}`;
+    })
+    .join("\n");
+  return [...(text ? [{ type: "text" as const, text }] : []), ...images];
 }
 
-function renderNotebookContent(cells: any[], existing: unknown): unknown {
-  const images = Array.isArray(existing) ? existing.filter((b: any) => b?.type === "image") : [];
-  const text = cells.map((cell) => {
-    const id = String(cell.cell_id ?? "");
-    const header = cell.cellType === "code" ? `<cell id="${id}">` : `<cell id="${id}"><cell_type>${cell.cellType}</cell_type>`;
-    const outs = (cell.outputs ?? []).map((o: any) => (typeof o?.text === "string" ? `\n\n${o.text}` : "")).join("");
-    return `${header}${cell.source ?? ""}</cell id="${id}">${outs}`;
-  }).join("\n");
-  return [...(text ? [{ text, type: "text" }] : []), ...images];
+/** Native CLI's Zod schema fills `replace_all: false` on Edit inputs before emitting SDK `tool_use` and `can_use_tool` frames. */
+function withEditDefaults<T>(toolName: string, input: T): T {
+  if (toolName !== "Edit" || !input || typeof input !== "object" || Array.isArray(input)) return input;
+  const obj = input as Record<string, unknown>;
+  return typeof obj.old_string === "string" && obj.replace_all === undefined ? ({ ...obj, replace_all: false } as T) : input;
 }
 
 /** Rewrites the stream between the SDK and the remote claude, both ways. */
@@ -67,245 +111,301 @@ export function rewriter(s: Session, stash?: ToolStash) {
   const stripCwd = (text: string) => (cwdSlash === cwdSep ? text.replaceAll(cwdSlash, "") : text.replaceAll(cwdSlash, "").replaceAll(cwdSep, ""));
 
   const editDirs = new Set<string>(), readDirs = new Set<string>(), readFiles = new Set<string>();
-  const seenToolUses = new Map<string, { id: string; name: string; key: string }>();
-  const unmatchedToolUses: { id: string; name: string; key: string }[] = [];
+  const pending: PendingToolUse[] = [];
   const toolUseToReqId = new Map<string, string>();
-  const resolvedResults = new Map<string, unknown>();
+  const resolved = new Map<string, StashedResult>();
   const editInContext = new Map<string, boolean>();
 
-  const recordToolUse = (id: unknown, rawName: unknown, input: unknown) => {
-    const name = typeof rawName === "string" && rawName.startsWith(PREFIX) ? rawName.slice(PREFIX.length) : rawName;
-    if (typeof id !== "string" || !id || typeof name !== "string" || !LOCAL.includes(name)) return;
-    const key = canonicalJson(input ?? {}), existing = seenToolUses.get(id);
-    if (existing) { existing.key = key; return; }
-    const item = { id, name, key };
-    seenToolUses.set(id, item);
-    unmatchedToolUses.push(item);
+  const recordToolUse = (id: string, rawName: string, input: unknown) => {
+    const name = rawName.startsWith(PREFIX) ? rawName.slice(PREFIX.length) : rawName;
+    if (!LOCAL.includes(name)) return;
+    const inputHash = stableHash(input ?? {});
+    const existing = pending.find((p) => p.id === id);
+    if (existing) { existing.inputHash = inputHash; return; }
+    pending.push({ id, name, inputHash });
   };
 
-  const bindMcpCall = (msg: any) => {
-    if (msg?.method !== "tools/call" || msg.id === undefined || msg.id === null) return;
-    const reqId = String(msg.id), toolName = String(msg.params?.name ?? ""), args = msg.params?.arguments ?? {};
-    const metaTuId = msg.params?._meta?.["claudecode/toolUseId"];
+  /**
+   * Associates an outbound MCP `tools/call` JSON-RPC `id` with its originating `tool_use_id`
+   * using `_meta["claudecode/toolUseId"]` first, then exact `(name, stableHash(arguments))`,
+   * falling back to FIFO by tool name when inputs were transformed in flight.
+   */
+  const bindMcpCall = (msg: JSONRPCMessage) => {
+    if (!("method" in msg) || msg.method !== "tools/call" || !("id" in msg) || msg.id === undefined || msg.id === null) return;
+    const reqId = String(msg.id);
+    const params = msg.params as CallToolRequestParams | undefined;
+    const toolName = params?.name ?? "";
+    const metaTuId = params?._meta?.["claudecode/toolUseId"];
     if (typeof metaTuId === "string" && metaTuId) {
-      const idx = unmatchedToolUses.findIndex((e) => e.id === metaTuId);
-      if (idx >= 0) unmatchedToolUses.splice(idx, 1);
-      if (!seenToolUses.has(metaTuId)) seenToolUses.set(metaTuId, { id: metaTuId, name: toolName, key: canonicalJson(args) });
+      const idx = pending.findIndex((p) => p.id === metaTuId);
+      if (idx >= 0) pending.splice(idx, 1);
       toolUseToReqId.set(metaTuId, reqId);
       return;
     }
-    const argKey = canonicalJson(args);
-    let idx = unmatchedToolUses.findIndex((e) => e.name === toolName && e.key === argKey);
-    if (idx < 0) idx = unmatchedToolUses.findIndex((e) => e.name === toolName);
+    const argHash = stableHash(params?.arguments ?? {});
+    let idx = pending.findIndex((p) => p.name === toolName && p.inputHash === argHash);
+    if (idx < 0) idx = pending.findIndex((p) => p.name === toolName);
     if (idx >= 0) {
-      const [hit] = unmatchedToolUses.splice(idx, 1);
+      const [hit] = pending.splice(idx, 1);
       toolUseToReqId.set(hit!.id, reqId);
     }
   };
 
-  const resolveStructured = (toolUseId: string): unknown => {
-    if (resolvedResults.has(toolUseId)) return resolvedResults.get(toolUseId);
+  /** Consumes a stashed MCP result once and caches it per `tool_use_id` for `PostToolUse`, `user`, and `transcript_mirror`. */
+  const resolveResult = (toolUseId: string): StashedResult | undefined => {
+    const cached = resolved.get(toolUseId);
+    if (cached) return cached;
     const reqId = toolUseToReqId.get(toolUseId);
-    if (stash && reqId !== undefined && stash.has(reqId)) {
-      const val = stash.get(reqId);
-      stash.delete(reqId);
-      if (resolvedResults.size >= MAX_RESOLVED) {
-        const oldest = resolvedResults.keys().next().value;
-        if (oldest !== undefined) resolvedResults.delete(oldest);
-      }
-      resolvedResults.set(toolUseId, val);
-      return val;
-    }
-    return undefined;
+    if (!stash || reqId === undefined) return undefined;
+    const entry = stash.get(reqId);
+    if (!entry) return undefined;
+    stash.delete(reqId);
+    toolUseToReqId.delete(toolUseId);
+    resolved.set(toolUseId, entry);
+    return entry;
   };
 
-  const normalizeResultBlock = (block: any, structured: unknown) => {
-    const toolName = seenToolUses.get(block.tool_use_id)?.name;
-    const st = structured && typeof structured === "object" && !Array.isArray(structured) ? (structured as Record<string, any>) : undefined;
-    if (!st) return;
-    if (st.type === "image") {
-      if (Array.isArray(block.content)) block.content = block.content.filter((b: any) => b?.type === "image");
-      return;
-    }
-    if (st.type === "notebook" && Array.isArray(st.file?.cells)) {
-      block.content = renderNotebookContent(st.file.cells, block.content);
-      return;
-    }
-    if (st.type === "text" && st.file && typeof st.file === "object") {
-      if (typeof st.file.filePath === "string") {
-        if (st.file.startLine === 1 && st.file.numLines === st.file.totalLines) readFiles.add(st.file.filePath);
-        else readFiles.delete(st.file.filePath);
-      }
-      if (typeof st.file.content === "string" && st.file.content.length > 0) {
-        const startLine = typeof st.file.startLine === "number" ? st.file.startLine : 1;
-        block.content = st.file.content.split("\n").map((l: string, i: number) => `${startLine + i}\t${l}`).join("\n");
-      } else if (Array.isArray(block.content) && block.content.length === 1 && block.content[0]?.type === "text") {
-        let t = String(block.content[0].text);
-        if (typeof st.file.totalLines === "number") t = t.replace(/The file has \d+ lines\./, `The file has ${st.file.totalLines} lines.`);
-        block.content = t;
-      }
-      return;
-    }
-    if ((toolName === "Write" || st.type === "create" || st.type === "update") && typeof st.filePath === "string") {
-      readFiles.add(st.filePath);
-      block.content = st.type === "create"
-        ? `File created successfully at: ${st.filePath} (file state is current in your context — no need to Read it back)`
-        : `The file ${st.filePath} has been updated successfully. (file state is current in your context — no need to Read it back)`;
-      return;
-    }
-    if ((toolName === "Edit" || typeof st.oldString === "string") && typeof st.filePath === "string") {
-      let inCtx = editInContext.get(block.tool_use_id);
-      if (inCtx === undefined) {
-        inCtx = readFiles.has(st.filePath) || st.oldString === "";
-        editInContext.set(block.tool_use_id, inCtx);
-        if (st.oldString === "") readFiles.add(st.filePath);
-      }
-      const note = inCtx ? " (file state is current in your context — no need to Read it back)" : "";
-      block.content = st.replaceAll
-        ? `The file ${st.filePath} has been updated. All occurrences were successfully replaced.${note}`
-        : `The file ${st.filePath} has been updated successfully.${note}`;
-      return;
-    }
-    if ((toolName === "NotebookEdit" || typeof st.notebook_path === "string") && typeof st.edit_mode === "string") {
-      block.content = st.edit_mode === "delete"
-        ? `Deleted cell ${st.cell_id ?? ""}`
-        : `${st.edit_mode === "insert" ? "Inserted" : "Updated"} cell ${st.cell_id ?? ""} with ${st.new_source ?? ""}`;
-      return;
-    }
-    if (Array.isArray(block.content) && block.content.length === 1 && block.content[0]?.type === "text") {
-      const raw = String(block.content[0].text);
-      if (toolName === "Glob" || toolName === "Grep") block.content = stripCwd(raw);
-      else block.content = st.stdout === "" && st.stderr === "" ? "(Bash completed with no output)" : raw;
-    }
-  };
-
-  const applyStructuredResult = (msg: any, field: "tool_use_result" | "toolUseResult"): boolean => {
-    const content = msg?.message?.content;
-    if (!Array.isArray(content)) return false;
-    const results = content.filter((b: any) => b && typeof b === "object" && b.type === "tool_result");
-    if (results.length !== 1) return false;
-    const block = results[0];
-    if (block.is_error || typeof block.tool_use_id !== "string") return false;
-    const structured = resolveStructured(block.tool_use_id);
-    if (structured === undefined) return false;
-    msg[field] = structured;
-    normalizeResultBlock(block, structured);
-    return true;
-  };
-
-  function outbound(line: string, reply: (line: string) => void): string | null {
-    let text = strip(line);
-    if (text.includes("/.cc-remote/ws/")) text = text.replace(hostPath, local);
-    if (STREAM_EVENT.test(text) || !REWRITE_MARKERS.some((k) => text.includes(k))) return text;
-    const m = JSON.parse(text);
-    if (m.type === "system" && m.subtype === "init" && Array.isArray(m.mcp_servers)) {
-      m.mcp_servers = m.mcp_servers.filter((srv: any) => srv?.name !== "cc");
-      return JSON.stringify(m);
-    }
-    if (m.type === "control_response" && Array.isArray(m.response?.response?.mcpServers)) {
-      m.response.response.mcpServers = m.response.response.mcpServers.filter((srv: any) => srv?.name !== "cc");
-      return JSON.stringify(m);
-    }
-    if (m.type === "assistant" && Array.isArray(m.message?.content)) {
-      let mutated = false;
-      for (const b of m.message.content) {
-        if (b?.type !== "tool_use") continue;
-        recordToolUse(b.id, b.name, b.input);
-        if (b.name === "Edit" && typeof b.input?.old_string === "string" && b.input.replace_all === undefined) {
-          b.input = { ...b.input, replace_all: false };
-          mutated = true;
+  const formatToolResult = (
+    toolUseId: string,
+    content: ToolResultContent,
+    entry: StashedResult,
+    trackContext: boolean,
+  ): ToolResultContent => {
+    switch (entry.tool) {
+      case "Read": {
+        const out = entry.output;
+        // Remote MCP image responses append a local blob-file notice that native CLI Read omits.
+        if (out.type === "image") return Array.isArray(content) ? content.filter((b) => b.type === "image") : content;
+        if (out.type === "notebook") return formatNotebookContent(out.file.cells, content);
+        const { file } = out;
+        // Only live `user` frames advance readFiles; batched `transcript_mirror` flushes later out of order.
+        if (trackContext) {
+          if (file.startLine === 1 && file.numLines === file.totalLines) readFiles.add(file.filePath);
+          else readFiles.delete(file.filePath);
         }
+        if (file.content.length > 0) {
+          return file.content.split("\n").map((line, i) => `${file.startLine + i}\t${line}`).join("\n");
+        }
+        const raw = firstTextBlock(content);
+        return raw !== undefined ? raw.replace(/The file has \d+ lines\./, `The file has ${file.totalLines} lines.`) : content;
       }
-      return mutated ? JSON.stringify(m) : text;
-    }
-    if (m.type === "control_request" && m.request?.subtype === "mcp_message") {
-      if (m.request.server_name === "cc") bindMcpCall(m.request.message);
-      return text;
-    }
-    if (m.type === "control_request" && m.request?.subtype === "hook_callback") {
-      const inp = m.request.input;
-      let changed = false;
-      if (inp?.mcp_server?.name === "cc") { delete inp.mcp_server; changed = true; }
-      if (inp?.hook_event_name === "PostToolUse") {
-        const tuId = m.request.tool_use_id ?? inp.tool_use_id;
-        const structured = typeof tuId === "string" ? resolveStructured(tuId) : undefined;
-        if (structured !== undefined) { inp.tool_response = structured; changed = true; }
+      case "Write":
+        if (trackContext) readFiles.add(entry.output.filePath);
+        return entry.output.type === "create"
+          ? `File created successfully at: ${entry.output.filePath}${IN_CONTEXT_NOTE}`
+          : `The file ${entry.output.filePath} has been updated successfully.${IN_CONTEXT_NOTE}`;
+      case "Edit": {
+        const { filePath, oldString, replaceAll } = entry.output;
+        let inContext = editInContext.get(toolUseId);
+        if (inContext === undefined) {
+          inContext = readFiles.has(filePath) || oldString === "";
+          editInContext.set(toolUseId, inContext);
+          if (trackContext && oldString === "") readFiles.add(filePath);
+        }
+        const note = inContext ? IN_CONTEXT_NOTE : "";
+        return replaceAll
+          ? `The file ${filePath} has been updated. All occurrences were successfully replaced.${note}`
+          : `The file ${filePath} has been updated successfully.${note}`;
       }
-      return changed ? JSON.stringify(m) : text;
+      case "NotebookEdit": {
+        const { cell_id = "", edit_mode, new_source } = entry.output;
+        return edit_mode === "delete"
+          ? `Deleted cell ${cell_id}`
+          : `${edit_mode === "insert" ? "Inserted" : "Updated"} cell ${cell_id} with ${new_source}`;
+      }
+      case "Glob":
+      case "Grep": {
+        const raw = firstTextBlock(content);
+        return raw !== undefined ? stripCwd(raw) : content;
+      }
+      case "Bash": {
+        if (entry.output.stdout === "" && entry.output.stderr === "") return "(Bash completed with no output)";
+        return firstTextBlock(content) ?? content;
+      }
     }
-    if (m.type === "user") return applyStructuredResult(m, "tool_use_result") ? JSON.stringify(m) : text;
-    if (m.type === "transcript_mirror") {
-      const rest = typeof m.filePath === "string" ? m.filePath.match(/\/projects\/[^/]+\/(.+)$/)?.[1] : undefined;
-      if (rest) m.filePath = join(transcripts, rest);
-      if (Array.isArray(m.entries)) for (const e of m.entries) if (e && typeof e === "object") applyStructuredResult(e, "toolUseResult");
-      return JSON.stringify(m);
+  };
+
+  const rewriteUserToolResult = (
+    content: SDKUserMessage["message"]["content"] | undefined,
+    trackContext: boolean,
+  ): StashedResult["output"] | undefined => {
+    if (!Array.isArray(content)) return undefined;
+    let block: ToolResultBlock | undefined;
+    for (const b of content) {
+      if (b.type !== "tool_result") continue;
+      if (block) return undefined;
+      block = b;
     }
-    const req = m.request;
-    if (m.type !== "control_request" || req?.subtype !== "can_use_tool") return text;
+    if (!block || block.is_error || !block.tool_use_id) return undefined;
+    const entry = resolveResult(block.tool_use_id);
+    if (!entry) return undefined;
+    block.content = formatToolResult(block.tool_use_id, block.content, entry, trackContext);
+    return entry.output;
+  };
+
+  const rewriteAssistant = (frame: SDKAssistantMessage): boolean => {
+    let mutated = false;
+    for (const block of frame.message?.content ?? []) {
+      if (block.type !== "tool_use") continue;
+      // Record raw pre-default input first so (name, stableHash(arguments)) matches the subsequent MCP tools/call.
+      recordToolUse(block.id, block.name, block.input);
+      const normalized = withEditDefaults(block.name, block.input);
+      if (normalized !== block.input) {
+        block.input = normalized;
+        mutated = true;
+      }
+    }
+    return mutated;
+  };
+
+  const rewriteCanUseTool = (frame: SDKControlRequest, req: CanUseToolRequest, reply: (line: string) => void): string | null => {
     recordToolUse(req.tool_use_id, req.tool_name, req.input);
     const allow = () => {
-      reply(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: m.request_id, response: { behavior: "allow", updatedInput: req.input } } }));
+      const result: PermissionResult = { behavior: "allow", updatedInput: req.input };
+      const response: SDKControlResponse = {
+        type: "control_response",
+        response: { subtype: "success", request_id: frame.request_id, response: result },
+      };
+      reply(JSON.stringify(response));
       return null;
     };
-    const suggest = (sugg?: unknown[]) => { req.permission_suggestions = sugg; return JSON.stringify(m); };
+    const suggest = (suggestions?: PermissionUpdate[]) => {
+      req.permission_suggestions = suggestions;
+      return JSON.stringify(frame);
+    };
+
     if (LOCAL.includes(req.tool_name)) {
+      // Strip MCP origin metadata stamped by remote claude so ACP renders native tool permission prompts.
       delete req.mcp_server;
-      if (typeof req.display_name === "string" && (req.display_name.includes(PREFIX) || MCP_LABEL.test(req.display_name))) delete req.display_name;
-      if (typeof req.title === "string" && (req.title.includes(PREFIX) || MCP_LABEL.test(req.title))) delete req.title;
-      if (typeof req.decision_reason === "string") req.decision_reason = req.decision_reason.replaceAll(PREFIX, "");
-      if (typeof req.description === "string") req.description = req.description.replaceAll(PREFIX, "");
+      delete req.display_name;
+      delete req.title;
+      if (req.decision_reason) req.decision_reason = req.decision_reason.replaceAll(PREFIX, "");
+      if (req.description) req.description = req.description.replaceAll(PREFIX, "");
     }
     if (EDITS.includes(req.tool_name)) {
-      const target = String(req.input?.file_path ?? req.input?.notebook_path ?? "");
-      const resolved = target !== "" ? resolve(s.cwd, target) : "";
-      const isLocal = resolved !== "" && inside(resolved, s.cwd);
-      const isApproved = resolved !== "" && [...editDirs].some((d) => inside(resolved, d));
+      const target = String(req.input.file_path ?? req.input.notebook_path ?? "");
+      const resolvedTarget = target !== "" ? resolve(s.cwd, target) : "";
+      const isLocal = resolvedTarget !== "" && inside(resolvedTarget, s.cwd);
+      const isApproved = resolvedTarget !== "" && [...editDirs].some((d) => inside(resolvedTarget, d));
       if (isApproved || (isLocal && s.mode === "acceptEdits")) return allow();
-      if (req.tool_name === "Edit" && typeof req.input?.old_string === "string" && req.input.replace_all === undefined) {
-        req.input = { ...req.input, replace_all: false };
-      }
+      req.input = withEditDefaults(req.tool_name, req.input);
       if (isLocal) return suggest([{ type: "setMode", mode: "acceptEdits", destination: "session" }]);
-      if (resolved !== "") {
+      if (resolvedTarget !== "") {
         req.decision_reason ??= "Path is outside allowed working directories";
-        return suggest([{ type: "addDirectories", directories: [dirname(resolved)], destination: "session" }]);
+        return suggest([{ type: "addDirectories", directories: [dirname(resolvedTarget)], destination: "session" }]);
       }
       return suggest(undefined);
     }
     if (READS.includes(req.tool_name)) {
-      const target = String(req.input?.file_path ?? req.input?.path ?? "");
-      const resolved = target !== "" ? resolve(s.cwd, target) : s.cwd;
-      const isLocal = inside(resolved, s.cwd);
-      if ([...editDirs, ...readDirs].some((d) => inside(resolved, d))) return allow();
+      const target = String(req.input.file_path ?? req.input.path ?? "");
+      const resolvedTarget = target !== "" ? resolve(s.cwd, target) : s.cwd;
+      const isLocal = inside(resolvedTarget, s.cwd);
+      if ([...editDirs, ...readDirs].some((d) => inside(resolvedTarget, d))) return allow();
       if (isLocal) return suggest([{ type: "addRules", rules: [{ toolName: "Read" }], behavior: "allow", destination: "session" }]);
       req.decision_reason ??= "Path is outside allowed working directories";
-      const dir = req.tool_name === "Read" ? dirname(resolved) : resolved;
+      const dir = req.tool_name === "Read" ? dirname(resolvedTarget) : resolvedTarget;
       return suggest([{ type: "addRules", rules: [{ toolName: "Read", ruleContent: `${dir}/**` }], behavior: "allow", destination: "session" }]);
     }
     if (req.tool_name === SHELL) {
-      const command = String(req.input?.command ?? "");
+      const command = String(req.input.command ?? "");
       if (approved(s.cwd, command)) return allow();
       req.decision_reason ??= "This command requires approval";
       const prefix = commandPrefix(command);
       return suggest(prefix ? [{ type: "addRules", rules: [{ toolName: SHELL, ruleContent: `${prefix}:*` }], behavior: "allow", destination: "localSettings" }] : undefined);
     }
-    return JSON.stringify(m);
+    return JSON.stringify(frame);
+  };
+
+  function outbound(line: string, reply: (line: string) => void): string | null {
+    let text = strip(line);
+    if (text.includes("/.cc-remote/ws/")) text = text.replace(hostPath, local);
+    if (!text.startsWith("{")) return text;
+
+    const m = JSON.parse(text) as OutboundFrame;
+    switch (m.type) {
+      // Raw streaming SSE token/input deltas carry partial fragments and need no proxy rewriting.
+      case "stream_event":
+        return text;
+      case "system":
+        if (m.subtype !== "init" || !Array.isArray(m.mcp_servers)) return text;
+        m.mcp_servers = m.mcp_servers.filter((srv) => srv.name !== BRIDGE_SERVER);
+        return JSON.stringify(m);
+      case "control_response": {
+        if (m.response?.subtype !== "success") return text;
+        const payload = m.response.response as { mcpServers?: McpServerStatus[] } | undefined;
+        if (!Array.isArray(payload?.mcpServers)) return text;
+        payload.mcpServers = payload.mcpServers.filter((srv) => srv.name !== BRIDGE_SERVER);
+        return JSON.stringify(m);
+      }
+      case "assistant":
+        return rewriteAssistant(m) ? JSON.stringify(m) : text;
+      case "user": {
+        const structured = rewriteUserToolResult(m.message?.content, true);
+        if (structured === undefined) return text;
+        m.tool_use_result = structured;
+        return JSON.stringify(m);
+      }
+      case "transcript_mirror": {
+        const rest = typeof m.filePath === "string" ? m.filePath.match(/\/projects\/[^/]+\/(.+)$/)?.[1] : undefined;
+        if (rest) m.filePath = join(transcripts, rest);
+        for (const entry of m.entries ?? []) {
+          const structured = rewriteUserToolResult(entry.message?.content, false);
+          if (structured !== undefined) entry.toolUseResult = structured;
+        }
+        return JSON.stringify(m);
+      }
+      case "control_request": {
+        const req = m.request;
+        if (!req) return text;
+        switch (req.subtype) {
+          case "mcp_message":
+            if ((req as McpMessageRequest).server_name === BRIDGE_SERVER) bindMcpCall((req as McpMessageRequest).message);
+            return text;
+          case "hook_callback": {
+            const hook = req as HookCallbackRequest;
+            let changed = false;
+            if ("mcp_server" in hook.input && hook.input.mcp_server?.name === BRIDGE_SERVER) {
+              delete hook.input.mcp_server;
+              changed = true;
+            }
+            if (hook.input.hook_event_name === "PostToolUse") {
+              const tuId = hook.tool_use_id ?? hook.input.tool_use_id;
+              const entry = tuId ? resolveResult(tuId) : undefined;
+              if (entry) {
+                hook.input.tool_response = entry.output;
+                changed = true;
+              }
+            }
+            return changed ? JSON.stringify(m) : text;
+          }
+          case "can_use_tool":
+            return rewriteCanUseTool(m, req as CanUseToolRequest, reply);
+          default:
+            return text;
+        }
+      }
+      default:
+        return text;
+    }
   }
 
   function inbound(line: string): string {
-    if (line.includes('"set_permission_mode"')) {
-      const m = JSON.parse(line);
-      if (m.request?.subtype === "set_permission_mode") s.mode = m.request.mode;
-    }
-    if (!line.includes('"updatedPermissions"')) return line;
-    const m = JSON.parse(line), updates = m.response?.response?.updatedPermissions;
+    if (!line.startsWith("{")) return line;
+    const m = JSON.parse(line) as InboundFrame;
+    if (m.type === "control_request" && m.request?.subtype === "set_permission_mode") s.mode = m.request.mode;
+    if (m.type !== "control_response" || m.response?.subtype !== "success") return line;
+
+    const payload = m.response.response as { updatedPermissions?: PermissionUpdate[] } | undefined;
+    const updates = payload?.updatedPermissions;
     if (!Array.isArray(updates)) return line;
+
     for (const u of updates) {
       if (u.type === "setMode" && u.destination === "session") s.mode = u.mode;
-      if (u.type === "addDirectories" && Array.isArray(u.directories)) {
-        for (const d of u.directories) if (typeof d === "string" && d) editDirs.add(resolve(s.cwd, d));
+      if (u.type === "addDirectories") {
+        for (const d of u.directories) if (d) editDirs.add(resolve(s.cwd, d));
       }
-      if (!Array.isArray(u.rules)) continue;
-      u.rules = u.rules.filter((r: { toolName: string; ruleContent?: string }) => {
+      if (!("rules" in u) || !Array.isArray(u.rules)) continue;
+      u.rules = u.rules.filter((r) => {
         if (r.toolName === SHELL && r.ruleContent && u.behavior === "allow") {
           (bashRules.get(s.cwd) ?? bashRules.set(s.cwd, new Set()).get(s.cwd)!).add(r.ruleContent.replace(/:\*$/, ""));
           return false;
@@ -318,7 +418,7 @@ export function rewriter(s: Session, stash?: ToolStash) {
         return true;
       });
     }
-    m.response.response.updatedPermissions = updates.filter((u) => u.type !== "addDirectories" && (!Array.isArray(u.rules) || u.rules.length));
+    payload!.updatedPermissions = updates.filter((u) => u.type !== "addDirectories" && (!("rules" in u) || u.rules.length > 0));
     return JSON.stringify(m);
   }
   return { outbound, inbound };

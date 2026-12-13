@@ -422,21 +422,24 @@ function normalizeEvents(rawEvents: any[], ws: string, ext: string) {
       .replace(/<cell id="[0-9a-f]{8}">/g, '<cell id="<CELL_ID>">')
       .replace(/<\/cell id="[0-9a-f]{8}">/g, '</cell id="<CELL_ID>">');
 
+  /** Optional internal CLI telemetry/accounting keys on PostToolUse `toolResponse` that do not affect ACP rendering. */
+  const CLI_TELEMETRY_RESPONSE_KEYS = new Set([
+    "noOutputExpected",
+    "isImage",
+    "totalMatches",
+    "countIsComplete",
+    "totalFiles",
+    "totalLines",
+    "old_cell_type",
+    "contentNotInModelContext",
+  ]);
+
   const normToolResponse = (tr: any, toolName?: string): any => {
     if (!tr || typeof tr !== "object" || Array.isArray(tr)) return tr;
     const out: Record<string, any> = {};
     for (const k of Object.keys(tr).sort()) {
       const v = tr[k];
-      if (
-        k === "noOutputExpected" ||
-        k === "isImage" ||
-        k === "totalMatches" ||
-        k === "countIsComplete" ||
-        k === "totalFiles" ||
-        k === "totalLines" ||
-        k === "old_cell_type" ||
-        k === "contentNotInModelContext"
-      ) continue;
+      if (CLI_TELEMETRY_RESPONSE_KEYS.has(k)) continue;
       if (k === "error" && v === "") continue;
       if (k === "userModified" && tr.type !== undefined) continue;
       if (k === "durationMs") { out[k] = "<MS>"; continue; }

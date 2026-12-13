@@ -24,6 +24,8 @@
     "@anthropic-ai/claude-agent-sdk": "0.3.312",
     "@modelcontextprotocol/sdk": "1.32.2",
     "diff": "9.0.0",
+    "image-size": "2.3.0",
+    "stable-hash": "0.0.6",
     "zod": "^4.6.7"
   },
   "devDependencies": {
