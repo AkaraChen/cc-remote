@@ -75,14 +75,15 @@ type TrajectorySpec = {
   name: string;
   protocolVersion?: 1 | 2;
   chunkDelayMs?: number;
-  permissionMode: "bypassPermissions" | "default";
+  permissionMode?: "bypassPermissions" | "default" | "auto";
+  expectedInitialMode?: string;
   clientCapabilities: Record<string, unknown>;
   setupFiles: (ws: string, ext: string) => void;
   prompt: string;
   steps: StepSpec[];
   onPermission?: (req: any) => string;
   onTrackUpdate?: (ctx: { track: "native" | "remote"; update: any; sshPidLog?: string; triggerKillOnce: (fn: () => void) => void }) => void;
-  assertTrack?: (ctx: { track: "native" | "remote"; rawEvents: any[]; sshPidLog?: string }) => void;
+  assertTrack?: (ctx: { track: "native" | "remote"; rawEvents: any[]; sshPidLog?: string; ws: string; ext: string }) => void;
 };
 
 const LOCAL_TOOLS = new Set(["Read", "Write", "Edit", "Bash", "PowerShell", "Glob", "Grep", "NotebookEdit"]);
@@ -375,20 +376,26 @@ exec ${JSON.stringify(FAKESSH)} "$@"
     const sess = await call("session/new", {
       cwd: ws,
       mcpServers: [],
-      ...(proto === 2
+      ...(proto === 2 && spec.permissionMode !== undefined
         ? { configOptions: [{ configId: "mode", type: "id", value: spec.permissionMode }] }
         : {}),
       _meta: {
         claudeCode: {
           options: {
-            permissionMode: spec.permissionMode,
+            ...(spec.permissionMode !== undefined ? { permissionMode: spec.permissionMode } : {}),
             tools: ["Read", "Write", "Edit", "Bash", "Glob", "Grep", "NotebookEdit"],
           },
         },
       },
     });
     assert(!sess.error && sess.result?.sessionId, `${tag} session/new error: ${JSON.stringify(sess.error)}`);
-    if (proto === 1) {
+    if (spec.expectedInitialMode !== undefined) {
+      const actualMode = proto === 2
+        ? sess.result?.configOptions?.find((c: any) => c.id === "mode")?.currentValue
+        : sess.result?.modes?.currentModeId;
+      assert(actualMode === spec.expectedInitialMode, `${tag} expected initial mode ${spec.expectedInitialMode}, got ${actualMode}`);
+    }
+    if (proto === 1 && spec.permissionMode !== undefined) {
       const modeRes = await call("session/set_mode", { sessionId: sess.result.sessionId, modeId: spec.permissionMode });
       assert(!modeRes.error, `${tag} session/set_mode error: ${JSON.stringify(modeRes.error)}`);
     }
@@ -421,7 +428,7 @@ exec ${JSON.stringify(FAKESSH)} "$@"
     }
 
     // Check internal cc server hidden via authenticate/mcp_status? We also verify no cc/mcp leak in rawEvents.
-    spec.assertTrack?.({ track, rawEvents, sshPidLog });
+    spec.assertTrack?.({ track, rawEvents, sshPidLog, ws, ext });
 
     if (track === "remote") {
       const rawJson = JSON.stringify(rawEvents);
@@ -941,6 +948,128 @@ const trajectories: TrajectorySpec[] = [
       assert(exits.includes(1) && exits.includes(0), `${track}: expected v2 terminal_update exit codes 1 and 0, got ${JSON.stringify(exits)}`);
     },
   },
+  {
+    name: "6. Default auto mode workspace Read/Write/Edit/NotebookEdit",
+    expectedInitialMode: "auto",
+    clientCapabilities: STANDARD_CAPS,
+    setupFiles: (ws) => {
+      mkdirSync(join(ws, "src"), { recursive: true });
+      const lines = Array.from({ length: 12 }, (_, i) => `const line${i + 1} = ${i + 1};`);
+      writeFileSync(join(ws, "src/auto.ts"), `${lines.join("\n")}\n`);
+      writeFileSync(join(ws, "existing-auto.txt"), `${Array.from({ length: 10 }, (_, i) => `row-${i + 1}`).join("\n")}\n`);
+      writeFileSync(join(ws, "auto.ipynb"), JSON.stringify(sampleNb, null, 1) + "\n");
+    },
+    prompt: "In default auto mode, inspect and edit workspace files.",
+    steps: [
+      {
+        id: "t6-s1",
+        calls: [
+          { name: "Glob", input: () => ({ pattern: "src/*.ts" }) },
+          { name: "Grep", input: ({ ws }) => ({ pattern: "line5", path: join(ws, "src"), output_mode: "content" }) },
+          { name: "Read", input: ({ ws }) => ({ file_path: join(ws, "src/auto.ts") }) },
+          { name: "Read", input: ({ ws }) => ({ file_path: join(ws, "existing-auto.txt") }) },
+          { name: "Read", input: ({ ws }) => ({ file_path: join(ws, "auto.ipynb") }) },
+        ],
+      },
+      {
+        id: "t6-s2",
+        hasToolResult: true,
+        calls: [
+          { name: "Write", input: ({ ws }) => ({ file_path: join(ws, "created-auto.ts"), content: "export const autoCreated = true;\n" }) },
+          {
+            name: "Write",
+            input: ({ ws }) => ({
+              file_path: join(ws, "existing-auto.txt"),
+              content: `${Array.from({ length: 10 }, (_, i) => (i === 4 ? "row-5-auto-updated" : `row-${i + 1}`)).join("\n")}\n`,
+            }),
+          },
+          { name: "Edit", input: ({ ws }) => ({ file_path: join(ws, "src/auto.ts"), old_string: "const line5 = 5;", new_string: "const line5 = 500;" }) },
+          { name: "NotebookEdit", input: ({ ws }) => ({ notebook_path: join(ws, "auto.ipynb"), cell_id: "calc", new_source: "3 + 3" }) },
+        ],
+      },
+      { id: "t6-s3", hasToolResult: true, text: "Trajectory 6 (auto mode) complete." },
+    ],
+    assertTrack: ({ track, rawEvents, ws }) => {
+      const perms = rawEvents.filter((e) => e.type === "permission");
+      assert(perms.length === 0, `${track}: expected 0 permission prompts in auto mode for workspace edits, got ${perms.length}`);
+      const updates = rawEvents.filter((e) => e.type === "update").map((e) => e.update);
+      const failed = updates.filter((u) => u.status === "failed");
+      assert(failed.length === 0, `${track}: unexpected failed tool updates in auto mode: ${JSON.stringify(failed)}`);
+      assert(!JSON.stringify(rawEvents).includes("Classifier unavailable"), `${track}: hit Classifier unavailable in auto mode`);
+      assert(readFileSync(join(ws, "created-auto.ts"), "utf8") === "export const autoCreated = true;\n", `${track}: created-auto.ts mismatch`);
+      assert(readFileSync(join(ws, "existing-auto.txt"), "utf8").includes("row-5-auto-updated"), `${track}: existing-auto.txt not updated`);
+      assert(readFileSync(join(ws, "src/auto.ts"), "utf8").includes("const line5 = 500;"), `${track}: src/auto.ts not edited`);
+      assert(readFileSync(join(ws, "auto.ipynb"), "utf8").includes("3 + 3"), `${track}: auto.ipynb not edited`);
+    },
+  },
+  {
+    name: "7. Auto mode permission boundary (out-of-workspace, protected files, Bash)",
+    expectedInitialMode: "auto",
+    clientCapabilities: STANDARD_CAPS,
+    setupFiles: (ws, ext) => {
+      mkdirSync(join(ws, "src"), { recursive: true });
+      writeFileSync(join(ws, "src/in.ts"), "export const a = 1;\n");
+      writeFileSync(join(ext, "outside.ts"), "export const ext = 1;\n");
+    },
+    prompt: "Verify auto mode allows normal workspace edits while prompting for external, protected, and Bash actions.",
+    steps: [
+      {
+        id: "t7-s1",
+        calls: [
+          { name: "Read", input: ({ ws }) => ({ file_path: join(ws, "src/in.ts") }) },
+          { name: "Read", input: ({ ext }) => ({ file_path: join(ext, "outside.ts") }) },
+        ],
+      },
+      {
+        id: "t7-s2",
+        hasToolResult: true,
+        calls: [
+          { name: "Edit", input: ({ ws }) => ({ file_path: join(ws, "src/in.ts"), old_string: "a = 1", new_string: "a = 2" }) },
+          { name: "Write", input: ({ ws }) => ({ file_path: join(ws, "created.ts"), content: "export const c = 1;\n" }) },
+        ],
+      },
+      {
+        id: "t7-s3",
+        hasToolResult: true,
+        calls: [{ name: "Edit", input: ({ ext }) => ({ file_path: join(ext, "outside.ts"), old_string: "ext = 1", new_string: "ext = 2" }) }],
+      },
+      {
+        id: "t7-s4",
+        hasToolResult: true,
+        calls: [{ name: "Write", input: ({ ext }) => ({ file_path: join(ext, "outside-new.ts"), content: "export const extNew = 1;\n" }) }],
+      },
+      {
+        id: "t7-s5",
+        hasToolResult: true,
+        calls: [{ name: "Write", input: ({ ws }) => ({ file_path: join(ws, ".claude/settings.json"), content: '{"bad":true}\n' }) }],
+      },
+      {
+        id: "t7-s6",
+        hasToolResult: true,
+        calls: [{ name: "Bash", input: () => ({ command: "npm test", description: "Run tests in auto mode" }) }],
+      },
+      { id: "t7-s7", hasToolResult: true, text: "Trajectory 7 complete." },
+    ],
+    onPermission: (params) => {
+      const title = String(params.toolCall?.title ?? "");
+      if (title.includes("settings.json")) {
+        return params.options.find((o: any) => o.kind === "reject_once")?.optionId ?? params.options.at(-1).optionId;
+      }
+      return params.options.find((o: any) => o.optionId === "allow-once")?.optionId ?? params.options[0].optionId;
+    },
+    assertTrack: ({ track, rawEvents, ws, ext }) => {
+      const perms = rawEvents.filter((e) => e.type === "permission").map((e) => e.params);
+      assert(perms.length === 4, `${track}: expected 4 permission prompts (ext Edit, ext Write, .claude/settings.json Write, Bash), got ${perms.length}: ${JSON.stringify(perms.map((p) => p.toolCall?.title))}`);
+      assert(!JSON.stringify(rawEvents).includes("Classifier unavailable"), `${track}: hit Classifier unavailable`);
+      assert(readFileSync(join(ws, "src/in.ts"), "utf8").includes("a = 2"), `${track}: workspace Edit failed`);
+      assert(readFileSync(join(ws, "created.ts"), "utf8") === "export const c = 1;\n", `${track}: workspace Write failed`);
+      assert(readFileSync(join(ext, "outside.ts"), "utf8").includes("ext = 2"), `${track}: external Edit failed`);
+      assert(readFileSync(join(ext, "outside-new.ts"), "utf8") === "export const extNew = 1;\n", `${track}: external Write failed`);
+      assert(!existsSync(join(ws, ".claude/settings.json")), `${track}: rejected .claude/settings.json write must not exist on disk`);
+      const updates = rawEvents.filter((e) => e.type === "update").map((e) => e.update);
+      assert(updates.some((u) => u._meta?.terminal_exit?.exit_code === 0), `${track}: Bash npm test did not complete with exit_code 0`);
+    },
+  },
 ];
 
 async function runDifferential(spec: TrajectorySpec, caps = spec.clientCapabilities, variantTag = "std") {
@@ -992,6 +1121,11 @@ try {
   await runDifferential(trajectories[2]!, AIR_CAPS, "air");
   await runDifferential(trajectories[3]!);
   await runDifferential(trajectories[4]!, {}, "v2");
+  await runDifferential(trajectories[5]!, STANDARD_CAPS, "std");
+  await runDifferential(trajectories[5]!, AIR_CAPS, "air");
+  const t7Start = Date.now();
+  await runTrack(trajectories[6]!, "remote", "std");
+  console.log(`PASS ${trajectories[6]!.name} (remote) [${Date.now() - t7Start}ms]`);
 
   // Verify zero surviving daemon, agent, or ssh child processes and zero /proc references to runRoot.
   await Bun.sleep(100);
@@ -1030,7 +1164,7 @@ try {
     }
     assert(survivors.length === 0, `Surviving processes referencing ${runRoot}: ${survivors.join("; ")}`);
   }
-  console.log("PASS 6. zero leftover daemon/claude/ssh processes");
+  console.log("PASS 8. zero leftover daemon/claude/ssh processes");
 } finally {
   adapter.stop(true);
   await emu.close();

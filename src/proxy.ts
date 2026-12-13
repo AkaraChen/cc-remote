@@ -71,9 +71,99 @@ type TranscriptMirrorFrame = {
   entries?: (SessionStoreEntry & Partial<Pick<SDKUserMessage, "message">> & { toolUseResult?: StashedResult["output"] | unknown })[];
 };
 
+type BridgeModeOverrideFrame = {
+  type: "control_request";
+  request_id: string;
+  request: {
+    subtype: "set_mcp_permission_mode_override";
+    serverName: string;
+    mode: "default" | null;
+  };
+};
+
 type OutboundFrame = SDKMessage | SDKControlRequest | SDKControlResponse | TranscriptMirrorFrame;
 type InboundFrame = SDKControlRequest | SDKControlResponse;
 type PendingToolUse = { id: string; name: string; inputHash: string };
+
+const PROTECTED_DIRS = new Set([
+  ".git",
+  ".vscode",
+  ".idea",
+  ".claude",
+  ".husky",
+  ".cargo",
+  ".devcontainer",
+  ".yarn",
+  ".mvn",
+  ".claude-science",
+]);
+const PROTECTED_SUBPATHS = [
+  [".config", "git"],
+  [".docker", "config.json"],
+  [".docker", "contexts"],
+  [".docker", "cli-plugins"],
+];
+const PROTECTED_FILES = new Set([
+  ".gitconfig",
+  ".gitmodules",
+  ".bashrc",
+  ".bash_profile",
+  ".zshrc",
+  ".zprofile",
+  ".profile",
+  ".zshenv",
+  ".zlogin",
+  ".zlogout",
+  ".bash_login",
+  ".bash_aliases",
+  ".bash_logout",
+  ".envrc",
+  ".ripgreprc",
+  ".mcp.json",
+  ".claude.json",
+  ".npmrc",
+  ".yarnrc",
+  ".yarnrc.yml",
+  ".pnp.cjs",
+  ".pnp.loader.mjs",
+  ".pnp.js",
+  ".pnp.data.json",
+  ".pnpmfile.cjs",
+  "bunfig.toml",
+  ".bunfig.toml",
+  ".bazelrc",
+  ".bazelversion",
+  ".bazeliskrc",
+  ".pre-commit-config.yaml",
+  "lefthook.yml",
+  ".lefthook.yml",
+  "lefthook.yaml",
+  ".lefthook.yaml",
+  "gradle-wrapper.properties",
+  "maven-wrapper.properties",
+  ".devcontainer.json",
+  "pyrightconfig.json",
+]);
+
+/** Matches Claude CLI's protected-file safety check (`tge`/`Am`) inside a root directory, keeping `.claude/worktrees`. */
+function isProtectedEditPath(resolvedTarget: string, rootDir: string): boolean {
+  const rel = relative(rootDir, resolvedTarget);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return false;
+  const segs = rel.split(/[\\/]+/).filter(Boolean).map((p) => p.toLowerCase());
+  for (let i = 0; i < segs.length; i++) {
+    const seg = segs[i]!;
+    if (!PROTECTED_DIRS.has(seg)) continue;
+    if (seg === ".claude" && segs[i + 1] === "worktrees") continue;
+    return true;
+  }
+  for (const sub of PROTECTED_SUBPATHS) {
+    for (let i = 0; i + sub.length <= segs.length; i++) {
+      if (sub.every((part, j) => segs[i + j] === part)) return true;
+    }
+  }
+  const base = segs.at(-1);
+  return base !== undefined && PROTECTED_FILES.has(base);
+}
 
 const firstTextBlock = (content: ToolResultContent): string | undefined =>
   Array.isArray(content) && content.length === 1 && content[0]?.type === "text" ? content[0].text : undefined;
@@ -115,6 +205,30 @@ export function rewriter(s: Session, stash?: ToolStash) {
   const toolUseToReqId = new Map<string, string>();
   const resolved = new Map<string, StashedResult>();
   const editInContext = new Map<string, boolean>();
+  let initialized = false;
+  let bridgePinned = false;
+  let internalSeq = 0;
+  const internalReqIds = new Set<string>();
+  const pendingSetModes = new Map<string, Session["mode"]>();
+
+  const syncBridgeOverride = (send?: (line: string) => void) => {
+    if (!initialized || !send) return;
+    const wantPin = s.mode === "auto";
+    if (wantPin === bridgePinned) return;
+    bridgePinned = wantPin;
+    const request_id = `cc_remote_ovr_${++internalSeq}`;
+    internalReqIds.add(request_id);
+    const frame: BridgeModeOverrideFrame = {
+      type: "control_request",
+      request_id,
+      request: {
+        subtype: "set_mcp_permission_mode_override",
+        serverName: BRIDGE_SERVER,
+        mode: wantPin ? "default" : null,
+      },
+    };
+    send(JSON.stringify(frame));
+  };
 
   const recordToolUse = (id: string, rawName: string, input: unknown) => {
     const name = rawName.startsWith(PREFIX) ? rawName.slice(PREFIX.length) : rawName;
@@ -281,15 +395,27 @@ export function rewriter(s: Session, stash?: ToolStash) {
       delete req.title;
       if (req.decision_reason) req.decision_reason = req.decision_reason.replaceAll(PREFIX, "");
       if (req.description) req.description = req.description.replaceAll(PREFIX, "");
+      if (s.mode === "bypassPermissions") return allow();
     }
     if (EDITS.includes(req.tool_name)) {
       const target = String(req.input.file_path ?? req.input.notebook_path ?? "");
       const resolvedTarget = target !== "" ? resolve(s.cwd, target) : "";
       const isLocal = resolvedTarget !== "" && inside(resolvedTarget, s.cwd);
-      const isApproved = resolvedTarget !== "" && [...editDirs].some((d) => inside(resolvedTarget, d));
-      if (isApproved || (isLocal && s.mode === "acceptEdits")) return allow();
+      const approvedDir = resolvedTarget !== "" ? [...editDirs].find((d) => inside(resolvedTarget, d)) : undefined;
+      const isProtected =
+        (isLocal && isProtectedEditPath(resolvedTarget, s.cwd)) ||
+        (approvedDir !== undefined && isProtectedEditPath(resolvedTarget, approvedDir));
+      if (!isProtected && (approvedDir !== undefined || (isLocal && (s.mode === "acceptEdits" || s.mode === "auto")))) {
+        return allow();
+      }
       req.input = withEditDefaults(req.tool_name, req.input);
-      if (isLocal) return suggest([{ type: "setMode", mode: "acceptEdits", destination: "session" }]);
+      if (isLocal) {
+        return suggest(
+          !isProtected && s.mode !== "acceptEdits" && s.mode !== "auto"
+            ? [{ type: "setMode", mode: "acceptEdits", destination: "session" }]
+            : undefined,
+        );
+      }
       if (resolvedTarget !== "") {
         req.decision_reason ??= "Path is outside allowed working directories";
         return suggest([{ type: "addDirectories", directories: [dirname(resolvedTarget)], destination: "session" }]);
@@ -326,11 +452,33 @@ export function rewriter(s: Session, stash?: ToolStash) {
       // Raw streaming SSE token/input deltas carry partial fragments and need no proxy rewriting.
       case "stream_event":
         return text;
-      case "system":
+      case "system": {
+        if ((m.subtype === "init" || m.subtype === "status") && typeof m.permissionMode === "string") {
+          if (m.subtype === "init") initialized = true;
+          s.mode = m.permissionMode;
+          syncBridgeOverride(reply);
+        }
         if (m.subtype !== "init" || !Array.isArray(m.mcp_servers)) return text;
         m.mcp_servers = m.mcp_servers.filter((srv) => srv.name !== BRIDGE_SERVER);
         return JSON.stringify(m);
+      }
       case "control_response": {
+        const reqId = m.response?.request_id;
+        if (reqId && internalReqIds.delete(reqId)) return null;
+        if (reqId && pendingSetModes.has(reqId)) {
+          const prevMode = pendingSetModes.get(reqId)!;
+          pendingSetModes.delete(reqId);
+          if (m.response?.subtype === "error") {
+            s.mode = prevMode;
+            syncBridgeOverride(reply);
+          } else if (m.response?.subtype === "success") {
+            const reported = (m.response.response as { mode?: string } | undefined)?.mode;
+            if (typeof reported === "string") {
+              s.mode = reported === "manual" ? "default" : reported;
+              syncBridgeOverride(reply);
+            }
+          }
+        }
         if (m.response?.subtype !== "success") return text;
         const payload = m.response.response as { mcpServers?: McpServerStatus[] } | undefined;
         if (!Array.isArray(payload?.mcpServers)) return text;
@@ -389,10 +537,22 @@ export function rewriter(s: Session, stash?: ToolStash) {
     }
   }
 
-  function inbound(line: string): string {
+  function inbound(line: string, emit?: (extra: string, order: "before" | "after") => void): string {
     if (!line.startsWith("{")) return line;
     const m = JSON.parse(line) as InboundFrame;
-    if (m.type === "control_request" && m.request?.subtype === "set_permission_mode") s.mode = m.request.mode;
+    if (m.type === "control_request") {
+      if (m.request?.subtype === "initialize") {
+        initialized = true;
+        syncBridgeOverride((extra) => emit?.(extra, "after"));
+        return line;
+      }
+      if (m.request?.subtype === "set_permission_mode") {
+        pendingSetModes.set(m.request_id, s.mode);
+        s.mode = m.request.mode;
+        syncBridgeOverride((extra) => emit?.(extra, "before"));
+        return line;
+      }
+    }
     if (m.type !== "control_response" || m.response?.subtype !== "success") return line;
 
     const payload = m.response.response as { updatedPermissions?: PermissionUpdate[] } | undefined;
@@ -418,6 +578,7 @@ export function rewriter(s: Session, stash?: ToolStash) {
         return true;
       });
     }
+    syncBridgeOverride((extra) => emit?.(extra, "before"));
     payload!.updatedPermissions = updates.filter((u) => u.type !== "addDirectories" && (!("rules" in u) || u.rules.length > 0));
     return JSON.stringify(m);
   }
@@ -430,7 +591,12 @@ export function proxy(child: SpawnLike, s: Session, stash?: ToolStash): SpawnedP
   const toClaude = child.sendLine ?? ((line: string) => { if (child.stdin!.writable) child.stdin!.write(`${line}\n`); });
   child.stdin!.on("error", () => {});
 
-  const inParser = createLineParser((line) => toClaude(inbound(line)), undefined, Infinity);
+  const inParser = createLineParser((line) => {
+    const after: string[] = [];
+    const out = inbound(line, (extra, order) => (order === "before" ? toClaude(extra) : after.push(extra)));
+    toClaude(out);
+    for (const extra of after) toClaude(extra);
+  }, undefined, Infinity);
   stdin.on("data", inParser.push).on("end", () => { inParser.flush(); if (!child.sendLine) child.stdin!.end(); });
 
   let outBuf = "";

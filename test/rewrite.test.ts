@@ -1,8 +1,9 @@
 import type { FileEditOutput } from "@anthropic-ai/claude-agent-sdk/sdk-tools";
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { strip, widenMatcher } from "../src/names";
-import { commandPrefix, rewriter, type Session } from "../src/proxy";
+import { commandPrefix, proxy, rewriter, type Session, type SpawnLike } from "../src/proxy";
 import type { LocalReadOutput, ToolStash } from "../src/tools";
 import { projectKey, projectsDir } from "../src/sessions";
 import { quote, remoteCommand, rsh } from "../src/ssh";
@@ -278,6 +279,159 @@ describe("rewriter", () => {
       request: { subtype: "hook_callback", callback_id: "cb", tool_use_id: "tu_e", input: { hook_event_name: "PostToolUse", tool_name: "mcp__cc__Edit", tool_response: "raw" } },
     }), () => {})!);
     expect(hook.request.input.tool_response).toEqual(st);
+  });
+
+  test("approves normal in-workspace edits under auto mode while keeping protected, external, and Bash prompts", () => {
+    const askEdit = (tool_name: string, file_path: string) => ({
+      type: "control_request",
+      request_id: "e_auto",
+      request: {
+        subtype: "can_use_tool",
+        tool_name,
+        mcp_server: { name: "cc", source: "sdk" },
+        input: tool_name === "mcp__cc__NotebookEdit" ? { notebook_path: file_path, new_source: "x" } : { file_path, content: "x" },
+      },
+    });
+
+    for (const [tool, path] of [
+      ["mcp__cc__Edit", "a.ts"],
+      ["mcp__cc__Write", "/work/app/src/index.ts"],
+      ["mcp__cc__NotebookEdit", "/work/app/nb.ipynb"],
+      ["mcp__cc__Edit", "/work/app/.claude/worktrees/wt1/a.ts"],
+    ] as const) {
+      const res = out(session("auto"), askEdit(tool, path));
+      expect(res.msg).toBeNull();
+      expect(res.replies[0]).toMatchObject({
+        type: "control_response",
+        response: { subtype: "success", request_id: "e_auto", response: { behavior: "allow" } },
+      });
+    }
+
+    for (const badPath of ["/etc/passwd", "../outside.ts"]) {
+      const res = out(session("auto"), askEdit("mcp__cc__Edit", badPath));
+      expect(res.replies).toEqual([]);
+      expect(res.msg.request.tool_name).toBe("Edit");
+      expect(res.msg.request.decision_reason).toBe("Path is outside allowed working directories");
+      expect(res.msg.request.permission_suggestions).toEqual([
+        { type: "addDirectories", directories: [badPath === "/etc/passwd" ? "/etc" : "/work"], destination: "session" },
+      ]);
+    }
+
+    for (const prot of [
+      "/work/app/.git/config",
+      "/work/app/.claude/settings.json",
+      "/work/app/.mcp.json",
+      "/work/app/.bashrc",
+      "/work/app/.vscode/settings.json",
+    ]) {
+      for (const mode of ["auto", "acceptEdits"] as const) {
+        const res = out(session(mode), askEdit("mcp__cc__Write", prot));
+        expect(res.replies).toEqual([]);
+        expect(res.msg.request.tool_name).toBe("Write");
+        expect(res.msg.request.permission_suggestions).toBeUndefined();
+      }
+    }
+
+    const bashAsk = out(session("auto"), {
+      type: "control_request",
+      request_id: "b_auto",
+      request: { subtype: "can_use_tool", tool_name: "mcp__cc__Bash", input: { command: "npm test" } },
+    });
+    expect(bashAsk.replies).toEqual([]);
+    expect(bashAsk.msg.request.tool_name).toBe("Bash");
+    expect(bashAsk.msg.request.permission_suggestions).toEqual([
+      { type: "addRules", rules: [{ toolName: "Bash", ruleContent: "npm test:*" }], behavior: "allow", destination: "localSettings" },
+    ]);
+  });
+
+  test("pins internal cc bridge to default only while in auto mode and swallows internal override acks", async () => {
+    const sentToClaude: any[] = [];
+    const fromClaude = new PassThrough();
+    const child: SpawnLike = {
+      stdin: new PassThrough(),
+      stdout: fromClaude,
+      killed: false,
+      exitCode: null,
+      kill: () => true,
+      on: () => {},
+      once: () => {},
+      off: () => {},
+      sendLine: (line) => { sentToClaude.push(JSON.parse(line)); },
+    };
+
+    const s: Session = { cwd: "/work/app", hostDir: ".cc-remote/ws/box/work/app", mode: "auto" };
+    const p = proxy(child, s);
+    const receivedFromClaude: any[] = [];
+    p.stdout!.on("data", (c: Buffer) => {
+      for (const line of c.toString("utf8").split("\n")) {
+        if (line.trim()) receivedFromClaude.push(JSON.parse(line));
+      }
+    });
+
+    // 1. initialize under mode="auto" emits set_mcp_permission_mode_override AFTER initialize
+    p.stdin!.write(JSON.stringify({ type: "control_request", request_id: "init_1", request: { subtype: "initialize" } }) + "\n");
+    await Bun.sleep(10);
+    expect(sentToClaude.map((m) => m.request?.subtype)).toEqual(["initialize", "set_mcp_permission_mode_override"]);
+    expect(sentToClaude[1]).toMatchObject({
+      type: "control_request",
+      request: { subtype: "set_mcp_permission_mode_override", serverName: "cc", mode: "default" },
+    });
+
+    // Matching override response must be swallowed and not forwarded to the SDK.
+    const ovr1Id = sentToClaude[1].request_id;
+    fromClaude.write(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: ovr1Id, response: {} } }) + "\n");
+    await Bun.sleep(10);
+    expect(receivedFromClaude).toEqual([]);
+
+    // 2. set_permission_mode away from auto clears override BEFORE set_permission_mode
+    sentToClaude.length = 0;
+    p.stdin!.write(JSON.stringify({ type: "control_request", request_id: "pm_1", request: { subtype: "set_permission_mode", mode: "bypassPermissions" } }) + "\n");
+    await Bun.sleep(10);
+    expect(sentToClaude.map((m) => [m.request?.subtype, m.request?.mode])).toEqual([
+      ["set_mcp_permission_mode_override", null],
+      ["set_permission_mode", "bypassPermissions"],
+    ]);
+    expect(s.mode).toBe("bypassPermissions");
+
+    // 3. If set_permission_mode errors, mode rolls back to auto and re-pins cc
+    const ovr2Id = sentToClaude[0].request_id;
+    sentToClaude.length = 0;
+    fromClaude.write(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: ovr2Id, response: {} } }) + "\n");
+    fromClaude.write(JSON.stringify({ type: "control_response", response: { subtype: "error", request_id: "pm_1", error: "denied" } }) + "\n");
+    await Bun.sleep(10);
+    expect(s.mode).toBe("auto");
+    expect(sentToClaude).toHaveLength(1);
+    expect(sentToClaude[0].request).toEqual({ subtype: "set_mcp_permission_mode_override", serverName: "cc", mode: "default" });
+    expect(receivedFromClaude).toEqual([{ type: "control_response", response: { subtype: "error", request_id: "pm_1", error: "denied" } }]);
+
+    // 4. system.status reporting mode="default" clears pin; updatedPermissions setMode="auto" re-pins BEFORE control_response
+    const ovr3Id = sentToClaude[0].request_id;
+    sentToClaude.length = 0;
+    receivedFromClaude.length = 0;
+    fromClaude.write(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: ovr3Id, response: {} } }) + "\n");
+    fromClaude.write(JSON.stringify({ type: "system", subtype: "status", status: null, permissionMode: "default" }) + "\n");
+    await Bun.sleep(10);
+    expect(s.mode).toBe("default");
+    expect(sentToClaude).toHaveLength(1);
+    expect(sentToClaude[0].request).toEqual({ subtype: "set_mcp_permission_mode_override", serverName: "cc", mode: null });
+
+    const ovr4Id = sentToClaude[0].request_id;
+    fromClaude.write(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: ovr4Id, response: {} } }) + "\n");
+    sentToClaude.length = 0;
+    p.stdin!.write(JSON.stringify({
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: "ask_1",
+        response: { behavior: "allow", updatedPermissions: [{ type: "setMode", mode: "auto", destination: "session" }] },
+      },
+    }) + "\n");
+    await Bun.sleep(10);
+    expect(s.mode).toBe("auto");
+    expect(sentToClaude.map((m) => [m.type, m.request?.subtype, m.request?.mode])).toEqual([
+      ["control_request", "set_mcp_permission_mode_override", "default"],
+      ["control_response", undefined, undefined],
+    ]);
   });
 });
 
