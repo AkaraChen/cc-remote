@@ -129,7 +129,7 @@ export async function serve(dir = daemonDir()): Promise<void> {
     inst.signalCode = signal;
     deliverExit(inst);
     inst.drop?.();
-    setLinger(inst, () => forget(inst));
+    inst.exitDelivered ? forget(inst) : setLinger(inst, () => forget(inst));
   };
   const stopInstance = (inst: Instance) => {
     inst.drop?.();
@@ -274,7 +274,7 @@ export async function serve(dir = daemonDir()): Promise<void> {
         deliverExit(inst, socket);
         parser.stop();
         socket.end();
-        return setLinger(inst, () => forget(inst));
+        return inst.exitDelivered ? forget(inst) : setLinger(inst, () => forget(inst));
       }
       flushStderr(inst, socket);
       if (socket.destroyed) { parser.stop(); return detachInst(inst); }
