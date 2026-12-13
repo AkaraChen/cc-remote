@@ -74,6 +74,67 @@ type TranscriptMirrorFrame = {
 type OutboundFrame = SDKMessage | SDKControlRequest | SDKControlResponse | TranscriptMirrorFrame;
 type InboundFrame = SDKControlRequest | SDKControlResponse;
 type PendingToolUse = { id: string; name: string; inputHash: string };
+type SubagentToolCall = { name: string; input: Record<string, unknown> };
+type AgentToolStats = {
+  readCount: number;
+  searchCount: number;
+  bashCount: number;
+  editFileCount: number;
+  linesAdded: number;
+  linesRemoved: number;
+  otherToolCount: number;
+};
+
+const countLines = (s: unknown): number => (typeof s === "string" && s.length > 0 ? s.split("\n").length : 0);
+
+function singleToolResultId(content: SDKUserMessage["message"]["content"] | undefined): string | undefined {
+  if (!Array.isArray(content)) return undefined;
+  let id: string | undefined;
+  for (const b of content) {
+    if (b.type !== "tool_result") continue;
+    if (id !== undefined) return undefined;
+    id = b.tool_use_id;
+  }
+  return id;
+}
+
+/**
+ * Reclassifies `Agent` `toolStats` entries that remote claude counted under `otherToolCount`
+ * because bridged local tools were invoked under the `mcp__cc__` prefix.
+ */
+function reclassifyToolStats(result: unknown, calls: Map<string, SubagentToolCall> | undefined): boolean {
+  if (!calls?.size || !result || typeof result !== "object") return false;
+  const stats = (result as { toolStats?: unknown }).toolStats as Partial<AgentToolStats> | undefined;
+  if (!stats || typeof stats !== "object" || typeof stats.otherToolCount !== "number") return false;
+
+  let read = 0, search = 0, bash = 0, edit = 0, added = 0, removed = 0;
+  for (const { name, input } of calls.values()) {
+    if (name === "Read") read++;
+    else if (name === "Glob" || name === "Grep") search++;
+    else if (name === "Bash" || name === "PowerShell") bash++;
+    else if (EDITS.includes(name)) {
+      edit++;
+      if (name === "Edit") {
+        removed += countLines(input.old_string);
+        added += countLines(input.new_string);
+      } else if (name === "Write") {
+        added += countLines(input.content);
+      } else if (name === "NotebookEdit") {
+        added += countLines(input.new_source);
+      }
+    }
+  }
+  const moved = read + search + bash + edit;
+  if (moved === 0) return false;
+  stats.readCount = (stats.readCount ?? 0) + read;
+  stats.searchCount = (stats.searchCount ?? 0) + search;
+  stats.bashCount = (stats.bashCount ?? 0) + bash;
+  stats.editFileCount = (stats.editFileCount ?? 0) + edit;
+  stats.linesAdded = (stats.linesAdded ?? 0) + added;
+  stats.linesRemoved = (stats.linesRemoved ?? 0) + removed;
+  stats.otherToolCount = Math.max(0, stats.otherToolCount - moved);
+  return true;
+}
 
 const firstTextBlock = (content: ToolResultContent): string | undefined =>
   Array.isArray(content) && content.length === 1 && content[0]?.type === "text" ? content[0].text : undefined;
@@ -115,6 +176,7 @@ export function rewriter(s: Session, stash?: ToolStash) {
   const toolUseToReqId = new Map<string, string>();
   const resolved = new Map<string, StashedResult>();
   const editInContext = new Map<string, boolean>();
+  const subagentTools = new Map<string, Map<string, SubagentToolCall>>();
 
   const recordToolUse = (id: string, rawName: string, input: unknown) => {
     const name = rawName.startsWith(PREFIX) ? rawName.slice(PREFIX.length) : rawName;
@@ -243,12 +305,20 @@ export function rewriter(s: Session, stash?: ToolStash) {
     return entry.output;
   };
 
-  const rewriteAssistant = (frame: SDKAssistantMessage): boolean => {
+  const rewriteAssistant = (frame: SDKAssistantMessage, rawLine: string): boolean => {
     let mutated = false;
     for (const block of frame.message?.content ?? []) {
       if (block.type !== "tool_use") continue;
       // Record raw pre-default input first so (name, stableHash(arguments)) matches the subsequent MCP tools/call.
       recordToolUse(block.id, block.name, block.input);
+      if (frame.parent_tool_use_id && LOCAL.includes(block.name) && rawLine.includes(`${PREFIX}${block.name}`)) {
+        let calls = subagentTools.get(frame.parent_tool_use_id);
+        if (!calls) subagentTools.set(frame.parent_tool_use_id, (calls = new Map()));
+        const input = block.input && typeof block.input === "object" && !Array.isArray(block.input)
+          ? (block.input as Record<string, unknown>)
+          : {};
+        calls.set(block.id, { name: block.name, input });
+      }
       const normalized = withEditDefaults(block.name, block.input);
       if (normalized !== block.input) {
         block.input = normalized;
@@ -338,12 +408,16 @@ export function rewriter(s: Session, stash?: ToolStash) {
         return JSON.stringify(m);
       }
       case "assistant":
-        return rewriteAssistant(m) ? JSON.stringify(m) : text;
+        return rewriteAssistant(m, line) ? JSON.stringify(m) : text;
       case "user": {
         const structured = rewriteUserToolResult(m.message?.content, true);
-        if (structured === undefined) return text;
-        m.tool_use_result = structured;
-        return JSON.stringify(m);
+        if (structured !== undefined) {
+          m.tool_use_result = structured;
+          return JSON.stringify(m);
+        }
+        const tuId = singleToolResultId(m.message?.content);
+        if (tuId && reclassifyToolStats(m.tool_use_result, subagentTools.get(tuId))) return JSON.stringify(m);
+        return text;
       }
       case "transcript_mirror": {
         const rest = typeof m.filePath === "string" ? m.filePath.match(/\/projects\/[^/]+\/(.+)$/)?.[1] : undefined;
@@ -351,6 +425,10 @@ export function rewriter(s: Session, stash?: ToolStash) {
         for (const entry of m.entries ?? []) {
           const structured = rewriteUserToolResult(entry.message?.content, false);
           if (structured !== undefined) entry.toolUseResult = structured;
+          else {
+            const tuId = singleToolResultId(entry.message?.content);
+            if (tuId) reclassifyToolStats(entry.toolUseResult, subagentTools.get(tuId));
+          }
         }
         return JSON.stringify(m);
       }
@@ -373,6 +451,8 @@ export function rewriter(s: Session, stash?: ToolStash) {
               const entry = tuId ? resolveResult(tuId) : undefined;
               if (entry) {
                 hook.input.tool_response = entry.output;
+                changed = true;
+              } else if (tuId && reclassifyToolStats(hook.input.tool_response, subagentTools.get(tuId))) {
                 changed = true;
               }
             }

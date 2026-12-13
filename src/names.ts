@@ -9,10 +9,10 @@ export const EDITS = ["Write", "Edit", "NotebookEdit"];
 export const REMOVED = [...FILES, ...SHELLS, "LSP", "Monitor", "EnterWorktree", "ExitWorktree"];
 export const PREFIX = "mcp__cc__";
 
-const PREFIXED = new RegExp(`"${PREFIX}(${LOCAL.join("|")})"`, "g");
+const PREFIXED = new RegExp(`(?:\\b|(?<=(?<!\\\\)(?:\\\\\\\\)*\\\\[nrtbf]))${PREFIX}(${LOCAL.join("|")})\\b`, "g");
 
 /** Rewrites a serialized message so the local tools carry the names of the built-ins they replace. */
-export const strip = (json: string) => (json.includes(PREFIX) ? json.replace(PREFIXED, '"$1"') : json);
+export const strip = (json: string) => (json.includes(PREFIX) ? json.replace(PREFIXED, "$1") : json);
 
 /** Widens hook matchers written for built-in names so they also match our prefixed local tools. */
 export function widenMatcher(matcher: string | undefined): string | undefined {

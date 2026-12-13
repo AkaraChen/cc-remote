@@ -8,10 +8,42 @@ import { projectKey, projectsDir } from "../src/sessions";
 import { quote, remoteCommand, rsh } from "../src/ssh";
 
 describe("names", () => {
-  test("strips the MCP prefix from whole tool names only", () => {
-    const msg = JSON.stringify({ name: "mcp__cc__Bash", tools: ["WebSearch", "mcp__cc__Read"], text: "I used mcp__cc__Bash" });
-    expect(JSON.parse(strip(msg))).toEqual({ name: "Bash", tools: ["WebSearch", "Read"], text: "I used mcp__cc__Bash" });
+  test("strips the MCP prefix from whole values, sentences, and comma lists", () => {
+    const msg = JSON.stringify({
+      name: "mcp__cc__Bash",
+      tools: ["WebSearch", "mcp__cc__Read"],
+      error: "Auto mode is unavailable: its safety check does not run for this session, so mcp__cc__Edit was not run.",
+      toolsUsedLine: "<tools-used-before-summary>mcp__cc__Grep, mcp__cc__Read</tools-used-before-summary>",
+    });
+    const stripped = strip(msg);
+    expect(JSON.parse(stripped)).toEqual({
+      name: "Bash",
+      tools: ["WebSearch", "Read"],
+      error: "Auto mode is unavailable: its safety check does not run for this session, so Edit was not run.",
+      toolsUsedLine: "<tools-used-before-summary>Grep, Read</tools-used-before-summary>",
+    });
+    expect(strip(stripped)).toBe(stripped);
   });
+
+  test("preserves user text with non-local or partial mcp__cc__ mentions and keeps JSON escaping valid", () => {
+    const msg = JSON.stringify({
+      bare: "prefix is mcp__cc__ only",
+      unknown: "mcp__cc__CustomTool and mcp__cc__Agent",
+      partial: "mcp__cc__ReadFile and my_mcp__cc__Bash",
+      literalBackslashN: "keep\\nmcp__cc__Read intact",
+      escaped: "line1\nmcp__cc__Read failed\t\"mcp__cc__Write\" \\ done",
+    });
+    const stripped = strip(msg);
+    expect(JSON.parse(stripped)).toEqual({
+      bare: "prefix is mcp__cc__ only",
+      unknown: "mcp__cc__CustomTool and mcp__cc__Agent",
+      partial: "mcp__cc__ReadFile and my_mcp__cc__Bash",
+      literalBackslashN: "keep\\nmcp__cc__Read intact",
+      escaped: "line1\nRead failed\t\"Write\" \\ done",
+    });
+    expect(strip(stripped)).toBe(stripped);
+  });
+
   test("widens hook matchers that name local tools", () => {
     expect(widenMatcher("Edit|Write")).toBe("Edit|Write|mcp__cc__Write|mcp__cc__Edit");
     expect(widenMatcher("WebFetch")).toBe("WebFetch");
@@ -278,6 +310,94 @@ describe("rewriter", () => {
       request: { subtype: "hook_callback", callback_id: "cb", tool_use_id: "tu_e", input: { hook_event_name: "PostToolUse", tool_name: "mcp__cc__Edit", tool_response: "raw" } },
     }), () => {})!);
     expect(hook.request.input.tool_response).toEqual(st);
+  });
+
+  test("reclassifies bridged subagent tool calls in Agent toolStats across PostToolUse, user, and transcript_mirror", () => {
+    const r = rewriter(session());
+    // Subagent invokes bridged Grep, Read (x2), Bash, Edit, Write plus a genuine non-local tool (WebFetch).
+    const subAssistant = {
+      type: "assistant",
+      parent_tool_use_id: "tu_agent",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "tool_use", id: "sub_1", name: "mcp__cc__Grep", input: { pattern: "alpha" } },
+          { type: "tool_use", id: "sub_2", name: "mcp__cc__Read", input: { file_path: "/work/app/a.ts" } },
+          { type: "tool_use", id: "sub_3", name: "mcp__cc__Read", input: { file_path: "/work/app/b.ts" } },
+          { type: "tool_use", id: "sub_4", name: "mcp__cc__Bash", input: { command: "echo hi" } },
+          { type: "tool_use", id: "sub_5", name: "mcp__cc__Edit", input: { file_path: "/work/app/a.ts", old_string: "old", new_string: "new1\nnew2" } },
+          { type: "tool_use", id: "sub_6", name: "mcp__cc__Write", input: { file_path: "/work/app/c.ts", content: "x\ny\n" } },
+          { type: "tool_use", id: "sub_7", name: "WebFetch", input: { url: "https://example.com" } },
+        ],
+      },
+    };
+    r.outbound(JSON.stringify(subAssistant), () => {});
+    // Duplicate emission for the same tool_use id must not double-count.
+    r.outbound(JSON.stringify(subAssistant), () => {});
+
+    const rawAgentResult = () => ({
+      status: "completed",
+      agentId: "a1",
+      toolsUsed: ["mcp__cc__Grep", "mcp__cc__Read", "mcp__cc__Bash", "mcp__cc__Edit", "mcp__cc__Write", "WebFetch"],
+      toolsUsedLine: "<tools-used-before-summary>mcp__cc__Grep, mcp__cc__Read, mcp__cc__Bash, mcp__cc__Edit, mcp__cc__Write, WebFetch</tools-used-before-summary>",
+      toolStats: {
+        readCount: 0,
+        searchCount: 0,
+        bashCount: 0,
+        editFileCount: 0,
+        linesAdded: 0,
+        linesRemoved: 0,
+        otherToolCount: 7,
+      },
+    });
+    const expectedStats = {
+      readCount: 2,
+      searchCount: 1,
+      bashCount: 1,
+      editFileCount: 2,
+      linesAdded: 5,
+      linesRemoved: 1,
+      otherToolCount: 1,
+    };
+
+    const hook = JSON.parse(r.outbound(JSON.stringify({
+      type: "control_request",
+      request_id: "h_agent",
+      request: {
+        subtype: "hook_callback",
+        callback_id: "cb",
+        tool_use_id: "tu_agent",
+        input: { hook_event_name: "PostToolUse", tool_name: "Agent", tool_response: rawAgentResult() },
+      },
+    }), () => {})!);
+    expect(hook.request.input.tool_response.toolStats).toEqual(expectedStats);
+    expect(hook.request.input.tool_response.toolsUsedLine).toBe(
+      "<tools-used-before-summary>Grep, Read, Bash, Edit, Write, WebFetch</tools-used-before-summary>",
+    );
+
+    const user = JSON.parse(r.outbound(JSON.stringify({
+      type: "user",
+      message: {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: "tu_agent", content: [{ type: "text", text: "  <tools-used-before-summary>mcp__cc__Grep, mcp__cc__Read</tools-used-before-summary>\nDone." }] }],
+      },
+      tool_use_result: rawAgentResult(),
+    }), () => {})!);
+    expect(user.tool_use_result.toolStats).toEqual(expectedStats);
+    expect(user.message.content[0].content[0].text).toBe("  <tools-used-before-summary>Grep, Read</tools-used-before-summary>\nDone.");
+
+    const mirror = JSON.parse(r.outbound(JSON.stringify({
+      type: "transcript_mirror",
+      filePath: "/home/eric/.claude/projects/-home-eric--cc-remote-ws-box-work-app/s1.jsonl",
+      entries: [
+        {
+          type: "user",
+          message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu_agent", content: "ok" }] },
+          toolUseResult: rawAgentResult(),
+        },
+      ],
+    }), () => {})!);
+    expect(mirror.entries[0].toolUseResult.toolStats).toEqual(expectedStats);
   });
 });
 
