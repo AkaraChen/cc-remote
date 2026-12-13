@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -343,5 +343,32 @@ describe("daemonEnabled", () => {
       if (prev === undefined) delete Bun.env.CC_REMOTE_DAEMON;
       else Bun.env.CC_REMOTE_DAEMON = prev;
     }
+  });
+});
+
+describe("daemon install without systemctl", () => {
+  test("fails early with a clean error on Linux when systemctl is absent from PATH", async () => {
+    if (process.platform !== "linux") return;
+    const realHome = userInfo().homedir;
+    const wrapper = join(realHome, ".local", "bin", "cc-remoted");
+    const existedBefore = existsSync(wrapper);
+    const env: Record<string, string | undefined> = { ...process.env, HOME: realHome, PATH: "" };
+    delete env.CC_REMOTE_NO_SYSTEMD;
+    const proc = Bun.spawn([process.execPath, join(import.meta.dir, "..", "src", "main.ts"), "daemon", "install"], {
+      env,
+      stdout: "pipe",
+      stderr: "pipe",
+      stdin: "ignore",
+    });
+    const [code, stdout, stderr] = await Promise.all([
+      proc.exited,
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+    ]);
+    expect(code).toBe(1);
+    expect(stdout).toBe("");
+    expect(stderr).toContain("systemctl not found");
+    expect(stderr).not.toContain("ENOENT");
+    if (!existedBefore) expect(existsSync(wrapper)).toBe(false);
   });
 });

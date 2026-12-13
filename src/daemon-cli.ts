@@ -10,8 +10,10 @@ const WRAPPER = join(home, ".local/bin/cc-remoted");
 const UNIT = join(home, ".config/systemd/user/cc-remoted.service");
 const ctl = (...args: string[]) => Bun.spawnSync(["systemctl", "--user", ...args], { stdout: "inherit", stderr: "inherit" }).exitCode ?? 1;
 const put = (path: string, content: string) => { mkdirSync(dirname(path), { recursive: true }); writeFileSync(path, content); };
+const wantSystemd = () =>
+  process.platform === "linux" && !Bun.env.CC_REMOTE_NO_SYSTEMD && home === userInfo().homedir;
 const systemdAvailable = () =>
-  process.platform === "linux" && !Bun.env.CC_REMOTE_NO_SYSTEMD && home === userInfo().homedir &&
+  wantSystemd() && Boolean(Bun.which("systemctl")) &&
   Bun.spawnSync(["systemctl", "--user", "show-environment"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
 
 /** Handles `cc-remote daemon <subcommand>` and `cc-remoted <subcommand>`. */
@@ -37,6 +39,10 @@ export async function runDaemonCli(argv: string[]): Promise<number> {
   if (sub === "attach") { await door(); return 0; }
   if (sub === "stop") { console.log((await stopDaemon()) ? "stopped" : "daemon: not running"); return 0; }
   if (sub === "install") {
+    if (wantSystemd() && !Bun.which("systemctl")) {
+      console.error("cc-remote: systemctl not found in PATH; systemd is required on Linux (set CC_REMOTE_NO_SYSTEMD=1 to run a background daemon)");
+      return 1;
+    }
     put(WRAPPER, `#!/bin/sh\n# cc-remoted ${pkg.version} protocol=${PROTOCOL}\nexec ${selfCmd().map(quote).join(" ")} daemon "$@"\n`);
     chmodSync(WRAPPER, 0o755);
     let label = "background daemon";

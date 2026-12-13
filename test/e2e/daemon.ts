@@ -541,6 +541,7 @@ await step("7. true exit code and stderr fidelity", async () => {
   });
   assert(startup.result.code === 42, `expected exit code 42, got ${startup.result.code}`);
   assert(startup.stderr.includes("fatal startup error"), `missing startup stderr: ${startup.stderr}`);
+  await pollUntil(async () => ((await ask<{ instances: InstanceInfo[] }>({ status: true }, join(h7, ".cc-remote"))).instances.length === 0 ? true : undefined));
 
   // B. Offline crash while ssh disconnected replays remaining stdout + stderr tail + exit code
   const sshPidLog = join(h7, "ssh-pids.log");
@@ -578,6 +579,7 @@ await step("7. true exit code and stderr fidelity", async () => {
   const chSig = channel({ ssh: [wrap, "-T", "fakehost"], spawn: { argv: ["claude"], cwd: ".cc-remote/ws/h7c", env: {} } });
   const sigRes = await waitExit(chSig, 5000);
   assert(sigRes.code === null && sigRes.signal === "SIGKILL", `expected SIGKILL, got ${JSON.stringify(sigRes)}`);
+  await pollUntil(async () => ((await ask<{ instances: InstanceInfo[] }>({ status: true }, join(h7, ".cc-remote"))).instances.length === 0 ? true : undefined));
 });
 
 // 8. --steal takeover mutual exclusion
@@ -780,6 +782,7 @@ await step("11. exited instance tail replay and gone after delivery", async () =
   const tailOut = tailRes.msgs.filter((m) => m.type === "out").map((m) => (m as Extract<ServerMsg, { type: "out" }>).line);
   assert(tailOut.join(",") === "LINE2,TAIL", `unexpected tail lines: ${tailOut.join(",")}`);
   assert(tailRes.msgs.some((m) => m.type === "exit" && m.code === 0), "expected exit 0 after tail");
+  await pollUntil(async () => ((await ask<{ instances: InstanceInfo[] }>({ status: true }, dDir)).instances.length === 0 ? true : undefined));
 
   const endRes = await attachDirect(h11, { type: "hello", protocol: PROTOCOL, id, out: exitedInst.outSeq });
   assert(endRes.first.type === "error" && endRes.first.code === "gone", `expected gone at end, got ${JSON.stringify(endRes.first)}`);
