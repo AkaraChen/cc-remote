@@ -1,7 +1,7 @@
 import type { FileEditOutput } from "@anthropic-ai/claude-agent-sdk/sdk-tools";
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { strip, widenMatcher } from "../src/names";
+import { PREFIX, SERVER, strip, widenMatcher } from "../src/names";
 import { commandPrefix, rewriter, type Session } from "../src/proxy";
 import type { LocalReadOutput, ToolStash } from "../src/tools";
 import { projectKey, projectsDir } from "../src/sessions";
@@ -303,6 +303,69 @@ describe("Bash rules", () => {
     expect(ask("npm test -- a.ts").line).toBeNull();
     expect(ask("npm testing").line).not.toBeNull();
     expect(ask("npm test; rm -rf ~").line).not.toBeNull();
+  });
+});
+
+describe("auto-mode classifier override", () => {
+  const session = (mode = "default"): Session => ({ cwd: "/work/app", hostDir: ".cc-remote/ws/box/work/app", mode });
+  const initialize = JSON.stringify({ type: "control_request", request_id: "init-1", request: { subtype: "initialize" } });
+  const initialized = JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: "init-1", response: {} } });
+
+  const bridge = (mode: string) => {
+    const sent: string[] = [], replies: string[] = [];
+    const r = rewriter(session(mode), undefined, (line) => sent.push(line));
+    const outbound = (line: string) => { const got = r.outbound(line, (x) => replies.push(x)); r.flush(); return got === null ? null : JSON.parse(got); };
+    const inbound = (line: string) => { r.inbound(line); r.flush(); };
+    const overrides = () => sent.map((l) => JSON.parse(l)).filter((m) => m.request?.subtype === "set_mcp_permission_mode_override");
+    return { outbound, inbound, overrides };
+  };
+
+  test("holds the local tool server at default while the session is in auto mode", () => {
+    const b = bridge("auto");
+    b.inbound(initialize);
+    expect(b.overrides()).toEqual([]);
+    expect(b.outbound(initialized)).not.toBeNull();
+    expect(b.overrides()).toEqual([{
+      type: "control_request",
+      request_id: expect.stringMatching(/^cc-remote-override-/),
+      request: { subtype: "set_mcp_permission_mode_override", serverName: "cc", mode: "default" },
+    }]);
+  });
+
+  test("says nothing in the modes that never reach the classifier", () => {
+    for (const mode of ["default", "acceptEdits", "plan", "bypassPermissions"]) {
+      const b = bridge(mode);
+      b.inbound(initialize);
+      b.outbound(initialized);
+      expect(b.overrides()).toEqual([]);
+    }
+  });
+
+  test("follows the session in and out of auto mode, and drops the CLI's answer", () => {
+    const b = bridge("default");
+    b.inbound(initialize);
+    b.outbound(initialized);
+    expect(b.overrides()).toEqual([]);
+    b.inbound(JSON.stringify({ type: "control_request", request_id: "m1", request: { subtype: "set_permission_mode", mode: "auto" } }));
+    expect(b.overrides().map((m) => m.request.mode)).toEqual(["default"]);
+    b.inbound(JSON.stringify({ type: "control_request", request_id: "m2", request: { subtype: "set_permission_mode", mode: "default" } }));
+    expect(b.overrides().map((m) => m.request.mode)).toEqual(["default", null]);
+    const id = b.overrides()[0].request_id;
+    expect(b.outbound(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: id, response: {} } }))).toBeNull();
+    expect(b.outbound(JSON.stringify({ type: "control_response", response: { subtype: "success", request_id: "init-1", response: {} } }))).not.toBeNull();
+  });
+
+  test("is not sent again when the mode does not change", () => {
+    const b = bridge("auto");
+    b.inbound(initialize);
+    b.outbound(initialized);
+    b.inbound(JSON.stringify({ type: "control_request", request_id: "m1", request: { subtype: "set_permission_mode", mode: "auto" } }));
+    expect(b.overrides()).toHaveLength(1);
+  });
+
+  test("names the server the bridge registers under", () => {
+    expect(SERVER).toBe("cc");
+    expect(PREFIX).toBe(`mcp__${SERVER}__`);
   });
 });
 

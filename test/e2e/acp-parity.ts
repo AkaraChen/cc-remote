@@ -75,7 +75,7 @@ type TrajectorySpec = {
   name: string;
   protocolVersion?: 1 | 2;
   chunkDelayMs?: number;
-  permissionMode: "bypassPermissions" | "default";
+  permissionMode: "bypassPermissions" | "default" | "auto";
   clientCapabilities: Record<string, unknown>;
   setupFiles: (ws: string, ext: string) => void;
   prompt: string;
@@ -943,6 +943,33 @@ const trajectories: TrajectorySpec[] = [
   },
 ];
 
+/**
+ * Auto mode is the one place cc-remote cannot copy native behaviour. The classifier sits behind
+ * Anthropic's endpoint, so under any other base URL native denies every local edit with
+ * "Classifier unavailable" and never asks. cc-remote holds its own tool server at `default` for as
+ * long as the session stays in auto mode, so the edit is offered for approval instead of failing.
+ */
+async function runAutoMode() {
+  const t0 = Date.now();
+  const spec: TrajectorySpec = {
+    name: "auto mode local edit",
+    permissionMode: "auto",
+    clientCapabilities: {},
+    setupFiles: (ws) => writeFileSync(join(ws, "a.txt"), "hello\n"),
+    prompt: "Change the greeting in a.txt from hello to goodbye.",
+    steps: [
+      { id: "auto-1", calls: [{ name: "Edit", input: ({ ws }) => ({ file_path: join(ws, "a.txt"), old_string: "hello", new_string: "goodbye" }) }] },
+      { id: "auto-2", hasToolResult: true, text: "Done." },
+    ],
+    onPermission: (req) => req.options?.find((o: any) => o.kind === "allow_once")?.optionId ?? req.options?.[0]?.optionId,
+  };
+  const remote = await runTrack(spec, "remote", "auto");
+  const asked = remote.rawEvents.filter((e) => e.type === "permission");
+  assert(asked.length === 1, `auto: expected the edit to be offered for approval once, got ${asked.length} prompts`);
+  assert(readFileSync(join(remote.ws, "a.txt"), "utf8") === "goodbye\n", "auto: the approved edit was not applied");
+  console.log(`PASS auto mode offers the local edit instead of denying it [${Date.now() - t0}ms]`);
+}
+
 async function runDifferential(spec: TrajectorySpec, caps = spec.clientCapabilities, variantTag = "std") {
   const variant: TrajectorySpec = { ...spec, clientCapabilities: caps };
   const t0 = Date.now();
@@ -992,6 +1019,7 @@ try {
   await runDifferential(trajectories[2]!, AIR_CAPS, "air");
   await runDifferential(trajectories[3]!);
   await runDifferential(trajectories[4]!, {}, "v2");
+  await runAutoMode();
 
   // Verify zero surviving daemon, agent, or ssh child processes and zero /proc references to runRoot.
   await Bun.sleep(100);

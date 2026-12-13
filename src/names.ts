@@ -7,7 +7,8 @@ export const LOCAL = [...FILES, SHELL];
 export const READS = ["Read", "Glob", "Grep"];
 export const EDITS = ["Write", "Edit", "NotebookEdit"];
 export const REMOVED = [...FILES, ...SHELLS, "LSP", "Monitor", "EnterWorktree", "ExitWorktree"];
-export const PREFIX = "mcp__cc__";
+export const SERVER = "cc";
+export const PREFIX = `mcp__${SERVER}__`;
 
 const PREFIXED = new RegExp(`"${PREFIX}(${LOCAL.join("|")})"`, "g");
 

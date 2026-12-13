@@ -15,7 +15,7 @@ import type { CallToolRequestParams, JSONRPCMessage } from "@modelcontextprotoco
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { PassThrough, type Readable, type Writable } from "node:stream";
 import { stableHash } from "stable-hash";
-import { EDITS, LOCAL, PREFIX, READS, strip } from "./names";
+import { EDITS, LOCAL, PREFIX, READS, SERVER, strip } from "./names";
 import { SHELL } from "./platform";
 import { projectKey, projectsDir } from "./sessions";
 import type { NotebookCellResult, StashedResult, ToolStash } from "./tools";
@@ -34,8 +34,6 @@ export type Session = { cwd: string; hostDir: string; mode: PermissionMode | (st
 
 /** Suffix appended by native Claude CLI when the modified file already exists in context. */
 const IN_CONTEXT_NOTE = " (file state is current in your context — no need to Read it back)";
-/** Internal local-tool MCP bridge name hidden from `system.init` and `mcp_status`. */
-const BRIDGE_SERVER = "cc";
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const jsonText = (s: string) => JSON.stringify(s).slice(1, -1);
@@ -103,12 +101,50 @@ function withEditDefaults<T>(toolName: string, input: T): T {
 }
 
 /** Rewrites the stream between the SDK and the remote claude, both ways. */
-export function rewriter(s: Session, stash?: ToolStash) {
+export function rewriter(s: Session, stash?: ToolStash, send?: (line: string) => void) {
   const hostPath = new RegExp(`(?:/[^"\\\\/\\s]+)*/${escape(jsonText(s.hostDir))}(?=["/\\\\\\s]|$)`, "g");
   const local = jsonText(s.cwd), transcripts = join(projectsDir(), projectKey(s.cwd));
   const cwdSlash = s.cwd.endsWith("/") || s.cwd.endsWith("\\") ? s.cwd : `${s.cwd}/`;
   const cwdSep = s.cwd.endsWith(sep) ? s.cwd : `${s.cwd}${sep}`;
   const stripCwd = (text: string) => (cwdSlash === cwdSep ? text.replaceAll(cwdSlash, "") : text.replaceAll(cwdSlash, "").replaceAll(cwdSep, ""));
+
+  const queued: string[] = [], overrides = new Set<string>();
+  let applied = false, ready = false, sequence = 0, initId: string | undefined;
+
+  /**
+   * Auto mode hands MCP tool calls to a classifier the host may not have (a custom base URL has none),
+   * and that denial never reaches can_use_tool, so every local edit fails outright. Holding the local
+   * tool server at `default` while the session stays in auto mode routes each call here instead, where
+   * it is approved or offered for approval. `null` releases the pin back to the session mode.
+   */
+  function syncOverride() {
+    if (send === undefined || !ready) return;
+    const want = s.mode === "auto";
+    if (want === applied) return;
+    applied = want;
+    const request_id = `cc-remote-override-${process.pid}-${++sequence}`;
+    overrides.add(request_id);
+    queued.push(JSON.stringify({
+      type: "control_request",
+      request_id,
+      request: { subtype: "set_mcp_permission_mode_override", serverName: SERVER, mode: want ? "default" : null },
+    }));
+  }
+
+  function flush() { while (queued.length > 0) send?.(queued.shift()!); }
+
+  /** Drops the CLI's answer to our own override so the SDK never sees a request it did not send. */
+  function swallowOverride(line: string): boolean {
+    if (overrides.size === 0 || !line.includes("cc-remote-override-")) return false;
+    const m = JSON.parse(line) as { response?: { request_id?: string; subtype?: string; error?: string } };
+    const id = m.response?.request_id;
+    if (id === undefined || !overrides.has(id)) return false;
+    overrides.delete(id);
+    if (m.response?.subtype !== "success") {
+      console.error(`cc-remote: could not hold ${SERVER} out of the auto-mode classifier, so local tools still fail in auto mode: ${m.response?.error ?? "rejected"}`);
+    }
+    return true;
+  }
 
   const editDirs = new Set<string>(), readDirs = new Set<string>(), readFiles = new Set<string>();
   const pending: PendingToolUse[] = [];
@@ -317,6 +353,8 @@ export function rewriter(s: Session, stash?: ToolStash) {
   };
 
   function outbound(line: string, reply: (line: string) => void): string | null {
+    if (swallowOverride(line)) return null;
+    if (initId !== undefined && line.includes(initId)) { initId = undefined; ready = true; syncOverride(); }
     let text = strip(line);
     if (text.includes("/.cc-remote/ws/")) text = text.replace(hostPath, local);
     if (!text.startsWith("{")) return text;
@@ -328,13 +366,13 @@ export function rewriter(s: Session, stash?: ToolStash) {
         return text;
       case "system":
         if (m.subtype !== "init" || !Array.isArray(m.mcp_servers)) return text;
-        m.mcp_servers = m.mcp_servers.filter((srv) => srv.name !== BRIDGE_SERVER);
+        m.mcp_servers = m.mcp_servers.filter((srv) => srv.name !== SERVER);
         return JSON.stringify(m);
       case "control_response": {
         if (m.response?.subtype !== "success") return text;
         const payload = m.response.response as { mcpServers?: McpServerStatus[] } | undefined;
         if (!Array.isArray(payload?.mcpServers)) return text;
-        payload.mcpServers = payload.mcpServers.filter((srv) => srv.name !== BRIDGE_SERVER);
+        payload.mcpServers = payload.mcpServers.filter((srv) => srv.name !== SERVER);
         return JSON.stringify(m);
       }
       case "assistant":
@@ -359,12 +397,12 @@ export function rewriter(s: Session, stash?: ToolStash) {
         if (!req) return text;
         switch (req.subtype) {
           case "mcp_message":
-            if ((req as McpMessageRequest).server_name === BRIDGE_SERVER) bindMcpCall((req as McpMessageRequest).message);
+            if ((req as McpMessageRequest).server_name === SERVER) bindMcpCall((req as McpMessageRequest).message);
             return text;
           case "hook_callback": {
             const hook = req as HookCallbackRequest;
             let changed = false;
-            if ("mcp_server" in hook.input && hook.input.mcp_server?.name === BRIDGE_SERVER) {
+            if ("mcp_server" in hook.input && hook.input.mcp_server?.name === SERVER) {
               delete hook.input.mcp_server;
               changed = true;
             }
@@ -392,7 +430,8 @@ export function rewriter(s: Session, stash?: ToolStash) {
   function inbound(line: string): string {
     if (!line.startsWith("{")) return line;
     const m = JSON.parse(line) as InboundFrame;
-    if (m.type === "control_request" && m.request?.subtype === "set_permission_mode") s.mode = m.request.mode;
+    if (m.type === "control_request" && m.request?.subtype === "initialize") initId = m.request_id;
+    if (m.type === "control_request" && m.request?.subtype === "set_permission_mode") { s.mode = m.request.mode; syncOverride(); }
     if (m.type !== "control_response" || m.response?.subtype !== "success") return line;
 
     const payload = m.response.response as { updatedPermissions?: PermissionUpdate[] } | undefined;
@@ -419,23 +458,25 @@ export function rewriter(s: Session, stash?: ToolStash) {
       });
     }
     payload!.updatedPermissions = updates.filter((u) => u.type !== "addDirectories" && (!("rules" in u) || u.rules.length > 0));
+    syncOverride();
     return JSON.stringify(m);
   }
-  return { outbound, inbound };
+  return { outbound, inbound, flush };
 }
 
 /** Wraps the ssh process so the SDK reads and writes through the rewriter. */
 export function proxy(child: SpawnLike, s: Session, stash?: ToolStash): SpawnedProcess {
-  const { outbound, inbound } = rewriter(s, stash), stdin = new PassThrough(), stdout = new PassThrough();
+  const stdin = new PassThrough(), stdout = new PassThrough();
   const toClaude = child.sendLine ?? ((line: string) => { if (child.stdin!.writable) child.stdin!.write(`${line}\n`); });
+  const { outbound, inbound, flush } = rewriter(s, stash, toClaude);
   child.stdin!.on("error", () => {});
 
-  const inParser = createLineParser((line) => toClaude(inbound(line)), undefined, Infinity);
+  const inParser = createLineParser((line) => { toClaude(inbound(line)); flush(); }, undefined, Infinity);
   stdin.on("data", inParser.push).on("end", () => { inParser.flush(); if (!child.sendLine) child.stdin!.end(); });
 
   let outBuf = "";
   const flushOut = () => { if (outBuf) { stdout.write(outBuf); outBuf = ""; } };
-  const onOutLine = (line: string) => { const out = outbound(line, toClaude); if (out !== null) outBuf += `${out}\n`; };
+  const onOutLine = (line: string) => { const out = outbound(line, toClaude); if (out !== null) outBuf += `${out}\n`; flush(); };
   if (child.onLine) child.onLine(onOutLine, flushOut, () => { flushOut(); stdout.end(); });
   else {
     const outParser = createLineParser(onOutLine, undefined, Infinity);
