@@ -1,11 +1,13 @@
 import type { FileEditOutput } from "@anthropic-ai/claude-agent-sdk/sdk-tools";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { strip, widenMatcher } from "../src/names";
-import { commandPrefix, rewriter, type Session } from "../src/proxy";
+import { commandPrefix, proxy, rewriter, type Session, type SpawnLike } from "../src/proxy";
 import type { LocalReadOutput, ToolStash } from "../src/tools";
 import { projectKey, projectsDir } from "../src/sessions";
 import { quote, remoteCommand, rsh } from "../src/ssh";
+import { createLineParser } from "../src/wire";
 
 describe("names", () => {
   test("strips the MCP prefix from whole tool names only", () => {
@@ -278,6 +280,189 @@ describe("rewriter", () => {
       request: { subtype: "hook_callback", callback_id: "cb", tool_use_id: "tu_e", input: { hook_event_name: "PostToolUse", tool_name: "mcp__cc__Edit", tool_response: "raw" } },
     }), () => {})!);
     expect(hook.request.input.tool_response).toEqual(st);
+  });
+});
+
+describe("auto mode MCP permission override", () => {
+  function harness(mode = "default") {
+    const s: Session = { cwd: "/work/app", hostDir: ".cc-remote/ws/box/work/app", mode };
+    const toClaude: any[] = [];
+    const toSdk: any[] = [];
+    let pushOut!: (line: string) => void;
+    let flushOut!: () => void;
+    const child: SpawnLike = {
+      stdin: new PassThrough(),
+      stdout: new PassThrough(),
+      killed: false,
+      exitCode: null,
+      kill: () => true,
+      on: () => {},
+      once: () => {},
+      off: () => {},
+      sendLine: (line) => toClaude.push(JSON.parse(line)),
+      onLine: (cb, onFlush) => { pushOut = cb; flushOut = onFlush; },
+    };
+    const p = proxy(child, s);
+    const outParser = createLineParser((line) => toSdk.push(JSON.parse(line)), undefined, Infinity);
+    p.stdout!.on("data", (chunk: Buffer) => outParser.push(chunk));
+    return {
+      s,
+      toClaude,
+      toSdk,
+      fromSdk: (msg: object) => p.stdin!.write(`${JSON.stringify(msg)}\n`),
+      fromClaude: (msg: object) => { pushOut(JSON.stringify(msg)); flushOut(); },
+    };
+  }
+
+  test("waits for initialize success before pinning cc to default in auto mode and drops own control_response", () => {
+    const h = harness("auto");
+    h.fromSdk({ type: "control_request", request_id: "init-1", request: { subtype: "initialize" } });
+    expect(h.toClaude).toEqual([{ type: "control_request", request_id: "init-1", request: { subtype: "initialize" } }]);
+
+    h.fromClaude({ type: "system", subtype: "init", permissionMode: "auto", mcp_servers: [] });
+    expect(h.toClaude).toHaveLength(1);
+
+    h.fromClaude({ type: "control_response", response: { subtype: "success", request_id: "init-1", response: {} } });
+    expect(h.toSdk.some((m) => m.type === "control_response" && m.response?.request_id === "init-1")).toBe(true);
+    expect(h.toClaude).toHaveLength(2);
+    const overrideReq = h.toClaude[1];
+    expect(overrideReq).toEqual({
+      type: "control_request",
+      request_id: expect.any(String),
+      request: { subtype: "set_mcp_permission_mode_override", serverName: "cc", mode: "default" },
+    });
+
+    const sdkCountBefore = h.toSdk.length;
+    h.fromClaude({ type: "control_response", response: { subtype: "success", request_id: overrideReq.request_id, response: {} } });
+    expect(h.toSdk).toHaveLength(sdkCountBefore);
+
+    // Failed initialize must not send set_mcp_permission_mode_override.
+    const failed = harness("auto");
+    failed.fromSdk({ type: "control_request", request_id: "init-err", request: { subtype: "initialize" } });
+    failed.fromClaude({ type: "control_response", response: { subtype: "error", request_id: "init-err", error: "failed" } });
+    expect(failed.toClaude).toHaveLength(1);
+  });
+
+  test("syncs override on set_permission_mode and updatedPermissions, releasing with mode: null when leaving auto", () => {
+    const h = harness("default");
+    h.fromSdk({ type: "control_request", request_id: "init-1", request: { subtype: "initialize" } });
+    h.fromClaude({ type: "control_response", response: { subtype: "success", request_id: "init-1", response: {} } });
+    expect(h.toClaude).toHaveLength(1);
+
+    h.fromSdk({ type: "control_request", request_id: "pm-1", request: { subtype: "set_permission_mode", mode: "auto" } });
+    expect(h.toClaude.slice(1)).toEqual([
+      { type: "control_request", request_id: "pm-1", request: { subtype: "set_permission_mode", mode: "auto" } },
+      { type: "control_request", request_id: expect.any(String), request: { subtype: "set_mcp_permission_mode_override", serverName: "cc", mode: "default" } },
+    ]);
+
+    // Duplicate auto request emits no second override.
+    h.fromSdk({ type: "control_request", request_id: "pm-dup", request: { subtype: "set_permission_mode", mode: "auto" } });
+    expect(h.toClaude).toHaveLength(4);
+
+    // Leaving auto releases the override with mode: null after forwarding set_permission_mode.
+    h.fromSdk({ type: "control_request", request_id: "pm-2", request: { subtype: "set_permission_mode", mode: "bypassPermissions" } });
+    expect(h.toClaude.slice(4)).toEqual([
+      { type: "control_request", request_id: "pm-2", request: { subtype: "set_permission_mode", mode: "bypassPermissions" } },
+      { type: "control_request", request_id: expect.any(String), request: { subtype: "set_mcp_permission_mode_override", serverName: "cc", mode: null } },
+    ]);
+
+    // Switching between non-auto modes emits no override.
+    h.fromSdk({ type: "control_request", request_id: "pm-3", request: { subtype: "set_permission_mode", mode: "acceptEdits" } });
+    h.fromSdk({ type: "control_request", request_id: "pm-4", request: { subtype: "set_permission_mode", mode: "default" } });
+    expect(h.toClaude).toHaveLength(8);
+
+    // updatedPermissions setMode -> auto pins cc to default; setMode -> acceptEdits releases with null.
+    const allowToAuto = {
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: "perm-1",
+        response: { behavior: "allow", updatedPermissions: [{ type: "setMode", mode: "auto", destination: "session" }] },
+      },
+    };
+    h.fromSdk(allowToAuto);
+    expect(h.toClaude[8]).toEqual(allowToAuto);
+    expect(h.toClaude[9]).toEqual({
+      type: "control_request",
+      request_id: expect.any(String),
+      request: { subtype: "set_mcp_permission_mode_override", serverName: "cc", mode: "default" },
+    });
+
+    const allowToAcceptEdits = {
+      type: "control_response",
+      response: {
+        subtype: "success",
+        request_id: "perm-2",
+        response: { behavior: "allow", updatedPermissions: [{ type: "setMode", mode: "acceptEdits", destination: "session" }] },
+      },
+    };
+    h.fromSdk(allowToAcceptEdits);
+    expect(h.toClaude[10]).toEqual(allowToAcceptEdits);
+    expect(h.toClaude[11]).toEqual({
+      type: "control_request",
+      request_id: expect.any(String),
+      request: { subtype: "set_mcp_permission_mode_override", serverName: "cc", mode: null },
+    });
+
+    // Pre-initialize mode transitions defer sending until initialize succeeds, then send once.
+    const pre = harness("default");
+    pre.fromSdk({ type: "control_request", request_id: "pm-pre", request: { subtype: "set_permission_mode", mode: "auto" } });
+    pre.fromSdk({ type: "control_request", request_id: "init-pre", request: { subtype: "initialize" } });
+    expect(pre.toClaude).toHaveLength(2);
+    pre.fromClaude({ type: "control_response", response: { subtype: "success", request_id: "init-pre", response: {} } });
+    expect(pre.toClaude).toHaveLength(3);
+    expect(pre.toClaude[2].request).toEqual({ subtype: "set_mcp_permission_mode_override", serverName: "cc", mode: "default" });
+
+    // CLI rejection or clamping of set_permission_mode reverts s.mode and releases override.
+    const clamped = harness("default");
+    clamped.fromSdk({ type: "control_request", request_id: "init-c", request: { subtype: "initialize" } });
+    clamped.fromClaude({ type: "control_response", response: { subtype: "success", request_id: "init-c", response: {} } });
+    clamped.fromSdk({ type: "control_request", request_id: "pm-err", request: { subtype: "set_permission_mode", mode: "auto" } });
+    expect(clamped.toClaude[2].request.mode).toBe("default");
+    clamped.fromClaude({ type: "control_response", response: { subtype: "error", request_id: "pm-err", error: "auto disabled" } });
+    expect(clamped.s.mode).toBe("default");
+    expect(clamped.toClaude[3].request).toEqual({ subtype: "set_mcp_permission_mode_override", serverName: "cc", mode: null });
+
+    clamped.fromSdk({ type: "control_request", request_id: "pm-clamp", request: { subtype: "set_permission_mode", mode: "auto" } });
+    expect(clamped.toClaude[5].request.mode).toBe("default");
+    clamped.fromClaude({ type: "control_response", response: { subtype: "success", request_id: "pm-clamp", response: { mode: "default" } } });
+    expect(clamped.s.mode).toBe("default");
+    expect(clamped.toClaude[6].request).toEqual({ subtype: "set_mcp_permission_mode_override", serverName: "cc", mode: null });
+  });
+
+  test("warns and preserves prior override state when CLI rejects set_mcp_permission_mode_override", () => {
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const h = harness("default");
+      h.fromSdk({ type: "control_request", request_id: "init-1", request: { subtype: "initialize" } });
+      h.fromClaude({ type: "control_response", response: { subtype: "success", request_id: "init-1", response: {} } });
+
+      h.fromSdk({ type: "control_request", request_id: "pm-1", request: { subtype: "set_permission_mode", mode: "auto" } });
+      const overrideReq = h.toClaude[2];
+      expect(overrideReq.request).toEqual({ subtype: "set_mcp_permission_mode_override", serverName: "cc", mode: "default" });
+
+      const sdkCountBefore = h.toSdk.length;
+      h.fromClaude({
+        type: "control_response",
+        response: {
+          subtype: "error",
+          request_id: overrideReq.request_id,
+          error: "Unknown control request subtype: set_mcp_permission_mode_override",
+        },
+      });
+      expect(h.toSdk).toHaveLength(sdkCountBefore);
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(String(warn.mock.calls[0]?.[0])).toContain("Unknown control request subtype: set_mcp_permission_mode_override");
+
+      // Leaving auto does not emit mode: null because the default override was rejected; re-entering auto retries.
+      h.fromSdk({ type: "control_request", request_id: "pm-2", request: { subtype: "set_permission_mode", mode: "default" } });
+      expect(h.toClaude).toHaveLength(4);
+      h.fromSdk({ type: "control_request", request_id: "pm-3", request: { subtype: "set_permission_mode", mode: "auto" } });
+      expect(h.toClaude).toHaveLength(6);
+      expect(h.toClaude[5].request).toEqual({ subtype: "set_mcp_permission_mode_override", serverName: "cc", mode: "default" });
+    } finally {
+      warn.mockRestore();
+    }
   });
 });
 

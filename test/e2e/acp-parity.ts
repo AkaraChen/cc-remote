@@ -75,14 +75,14 @@ type TrajectorySpec = {
   name: string;
   protocolVersion?: 1 | 2;
   chunkDelayMs?: number;
-  permissionMode: "bypassPermissions" | "default";
+  permissionMode: "bypassPermissions" | "default" | "auto";
   clientCapabilities: Record<string, unknown>;
   setupFiles: (ws: string, ext: string) => void;
   prompt: string;
   steps: StepSpec[];
   onPermission?: (req: any) => string;
   onTrackUpdate?: (ctx: { track: "native" | "remote"; update: any; sshPidLog?: string; triggerKillOnce: (fn: () => void) => void }) => void;
-  assertTrack?: (ctx: { track: "native" | "remote"; rawEvents: any[]; sshPidLog?: string }) => void;
+  assertTrack?: (ctx: { track: "native" | "remote"; rawEvents: any[]; sshPidLog?: string; ws: string; ext: string }) => void;
 };
 
 const LOCAL_TOOLS = new Set(["Read", "Write", "Edit", "Bash", "PowerShell", "Glob", "Grep", "NotebookEdit"]);
@@ -421,7 +421,7 @@ exec ${JSON.stringify(FAKESSH)} "$@"
     }
 
     // Check internal cc server hidden via authenticate/mcp_status? We also verify no cc/mcp leak in rawEvents.
-    spec.assertTrack?.({ track, rawEvents, sshPidLog });
+    spec.assertTrack?.({ track, rawEvents, sshPidLog, ws, ext });
 
     if (track === "remote") {
       const rawJson = JSON.stringify(rawEvents);
@@ -943,6 +943,50 @@ const trajectories: TrajectorySpec[] = [
   },
 ];
 
+const autoTrajectory: TrajectorySpec = {
+  name: "6. Auto mode local tool permission gate",
+  permissionMode: "auto",
+  clientCapabilities: STANDARD_CAPS,
+  setupFiles: (ws) => {
+    mkdirSync(join(ws, "src"), { recursive: true });
+    writeFileSync(join(ws, "src/auto.ts"), "export const state = 'before';\n");
+  },
+  prompt: "Read and edit src/auto.ts in auto mode.",
+  steps: [
+    {
+      id: "t6-s1",
+      calls: [{ name: "Read", input: ({ ws }) => ({ file_path: join(ws, "src/auto.ts") }) }],
+    },
+    {
+      id: "t6-s2",
+      hasToolResult: true,
+      calls: [{ name: "Edit", input: ({ ws }) => ({ file_path: join(ws, "src/auto.ts"), old_string: "'before'", new_string: "'after'" }) }],
+    },
+    { id: "t6-s3", hasToolResult: true, text: "Trajectory 6 (auto mode) complete." },
+  ],
+  onPermission: (params) =>
+    params.options.find((o: any) => o.optionId === "allow-once")?.optionId ?? params.options[0].optionId,
+  assertTrack: ({ track, rawEvents, ws }) => {
+    const updates = rawEvents.filter((e) => e.type === "update").map((e) => e.update);
+    const perms = rawEvents.filter((e) => e.type === "permission").map((e) => e.params);
+    const failed = updates.filter((u) => u.sessionUpdate === "tool_call_update" && u.status === "failed");
+    const content = readFileSync(join(ws, "src/auto.ts"), "utf8");
+    assert(
+      failed.length === 0,
+      `${track}: expected 0 failed tool calls in auto mode, got ${failed.length}: ${JSON.stringify(failed)} (perms=${perms.length}, file=${JSON.stringify(content)})`,
+    );
+    assert(perms.length === 1, `${track}: expected 1 permission prompt for Edit in auto mode, got ${perms.length}`);
+    assert(content === "export const state = 'after';\n", `${track}: expected src/auto.ts to be updated, got ${JSON.stringify(content)}`);
+  },
+};
+
+async function runRemoteAuto(spec: TrajectorySpec) {
+  const t0 = Date.now();
+  const remote = await runTrack(spec, "remote", "auto");
+  const normRemote = normalizeEvents(remote.rawEvents, remote.ws, remote.ext);
+  console.log(`PASS ${spec.name} (remote) [${normRemote.length} normalized events, ${Date.now() - t0}ms]`);
+}
+
 async function runDifferential(spec: TrajectorySpec, caps = spec.clientCapabilities, variantTag = "std") {
   const variant: TrajectorySpec = { ...spec, clientCapabilities: caps };
   const t0 = Date.now();
@@ -992,6 +1036,7 @@ try {
   await runDifferential(trajectories[2]!, AIR_CAPS, "air");
   await runDifferential(trajectories[3]!);
   await runDifferential(trajectories[4]!, {}, "v2");
+  await runRemoteAuto(autoTrajectory);
 
   // Verify zero surviving daemon, agent, or ssh child processes and zero /proc references to runRoot.
   await Bun.sleep(100);
@@ -1030,7 +1075,7 @@ try {
     }
     assert(survivors.length === 0, `Surviving processes referencing ${runRoot}: ${survivors.join("; ")}`);
   }
-  console.log("PASS 6. zero leftover daemon/claude/ssh processes");
+  console.log("PASS 7. zero leftover daemon/claude/ssh processes");
 } finally {
   adapter.stop(true);
   await emu.close();

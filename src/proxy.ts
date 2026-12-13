@@ -71,6 +71,19 @@ type TranscriptMirrorFrame = {
   entries?: (SessionStoreEntry & Partial<Pick<SDKUserMessage, "message">> & { toolUseResult?: StashedResult["output"] | unknown })[];
 };
 
+type McpPermissionModeOverride = "default" | "auto" | null;
+/** Internal CLI `set_mcp_permission_mode_override` control request (tighten-only: `"default" | "auto" | null`). */
+type McpPermissionModeOverrideRequest = {
+  type: "control_request";
+  request_id: string;
+  request: {
+    subtype: "set_mcp_permission_mode_override";
+    serverName: string;
+    mode: McpPermissionModeOverride;
+    askForTools?: { name: string }[] | null;
+  };
+};
+
 type OutboundFrame = SDKMessage | SDKControlRequest | SDKControlResponse | TranscriptMirrorFrame;
 type InboundFrame = SDKControlRequest | SDKControlResponse;
 type PendingToolUse = { id: string; name: string; inputHash: string };
@@ -115,6 +128,30 @@ export function rewriter(s: Session, stash?: ToolStash) {
   const toolUseToReqId = new Map<string, string>();
   const resolved = new Map<string, StashedResult>();
   const editInContext = new Map<string, boolean>();
+
+  const normalizeMode = (mode: string) => (mode === "manual" ? "default" : mode);
+  s.mode = normalizeMode(s.mode);
+  let initialized = false;
+  let overrideSeq = 0;
+  let requestedOverride: McpPermissionModeOverride = null;
+  const initRequestIds = new Set<string>();
+  const modeRequests = new Map<string, string>();
+  const overrideRequests = new Map<string, { mode: McpPermissionModeOverride; prev: McpPermissionModeOverride }>();
+
+  const syncMcpOverride = (send?: (line: string) => void) => {
+    if (!initialized || !send) return;
+    const desired: McpPermissionModeOverride = s.mode === "auto" ? "default" : null;
+    if (desired === requestedOverride) return;
+    const request_id = `cc-remote-mcp-override-${++overrideSeq}`;
+    overrideRequests.set(request_id, { mode: desired, prev: requestedOverride });
+    requestedOverride = desired;
+    const frame: McpPermissionModeOverrideRequest = {
+      type: "control_request",
+      request_id,
+      request: { subtype: "set_mcp_permission_mode_override", serverName: BRIDGE_SERVER, mode: desired },
+    };
+    send(JSON.stringify(frame));
+  };
 
   const recordToolUse = (id: string, rawName: string, input: unknown) => {
     const name = rawName.startsWith(PREFIX) ? rawName.slice(PREFIX.length) : rawName;
@@ -326,11 +363,48 @@ export function rewriter(s: Session, stash?: ToolStash) {
       // Raw streaming SSE token/input deltas carry partial fragments and need no proxy rewriting.
       case "stream_event":
         return text;
-      case "system":
+      case "system": {
+        if ((m.subtype === "init" || m.subtype === "status") && typeof m.permissionMode === "string" && modeRequests.size === 0) {
+          s.mode = normalizeMode(m.permissionMode);
+          syncMcpOverride(reply);
+        }
         if (m.subtype !== "init" || !Array.isArray(m.mcp_servers)) return text;
         m.mcp_servers = m.mcp_servers.filter((srv) => srv.name !== BRIDGE_SERVER);
         return JSON.stringify(m);
+      }
       case "control_response": {
+        const reqId = m.response?.request_id;
+        if (typeof reqId === "string") {
+          const own = overrideRequests.get(reqId);
+          if (own) {
+            overrideRequests.delete(reqId);
+            if (m.response.subtype === "error") {
+              if (overrideRequests.size === 0) requestedOverride = own.prev;
+              console.warn(`cc-remote: set_mcp_permission_mode_override (${String(own.mode)}) rejected by claude: ${m.response.error}`);
+            }
+            return null;
+          }
+          if (initRequestIds.delete(reqId) && m.response.subtype === "success") {
+            initialized = true;
+            syncMcpOverride(reply);
+          }
+          const prevMode = modeRequests.get(reqId);
+          if (prevMode !== undefined) {
+            modeRequests.delete(reqId);
+            if (m.response.subtype === "error") {
+              if (modeRequests.size === 0) {
+                s.mode = prevMode;
+                syncMcpOverride(reply);
+              }
+            } else {
+              const effective = (m.response.response as { mode?: string } | undefined)?.mode;
+              if (typeof effective === "string" && modeRequests.size === 0) {
+                s.mode = normalizeMode(effective);
+                syncMcpOverride(reply);
+              }
+            }
+          }
+        }
         if (m.response?.subtype !== "success") return text;
         const payload = m.response.response as { mcpServers?: McpServerStatus[] } | undefined;
         if (!Array.isArray(payload?.mcpServers)) return text;
@@ -389,18 +463,32 @@ export function rewriter(s: Session, stash?: ToolStash) {
     }
   }
 
-  function inbound(line: string): string {
+  function inbound(line: string, send?: (line: string) => void): string {
     if (!line.startsWith("{")) return line;
     const m = JSON.parse(line) as InboundFrame;
-    if (m.type === "control_request" && m.request?.subtype === "set_permission_mode") s.mode = m.request.mode;
+    if (m.type === "control_request") {
+      if (m.request?.subtype === "initialize" && typeof m.request_id === "string") {
+        initRequestIds.add(m.request_id);
+      } else if (m.request?.subtype === "set_permission_mode") {
+        const prev = s.mode;
+        s.mode = normalizeMode(m.request.mode);
+        if (typeof m.request_id === "string") modeRequests.set(m.request_id, prev);
+        syncMcpOverride(send);
+      }
+      return line;
+    }
     if (m.type !== "control_response" || m.response?.subtype !== "success") return line;
 
     const payload = m.response.response as { updatedPermissions?: PermissionUpdate[] } | undefined;
     const updates = payload?.updatedPermissions;
     if (!Array.isArray(updates)) return line;
 
+    let modeChanged = false;
     for (const u of updates) {
-      if (u.type === "setMode" && u.destination === "session") s.mode = u.mode;
+      if (u.type === "setMode") {
+        s.mode = normalizeMode(u.mode);
+        modeChanged = true;
+      }
       if (u.type === "addDirectories") {
         for (const d of u.directories) if (d) editDirs.add(resolve(s.cwd, d));
       }
@@ -419,7 +507,12 @@ export function rewriter(s: Session, stash?: ToolStash) {
       });
     }
     payload!.updatedPermissions = updates.filter((u) => u.type !== "addDirectories" && (!("rules" in u) || u.rules.length > 0));
-    return JSON.stringify(m);
+    const serialized = JSON.stringify(m);
+    if (modeChanged) {
+      modeRequests.clear();
+      syncMcpOverride(send);
+    }
+    return serialized;
   }
   return { outbound, inbound };
 }
@@ -430,7 +523,11 @@ export function proxy(child: SpawnLike, s: Session, stash?: ToolStash): SpawnedP
   const toClaude = child.sendLine ?? ((line: string) => { if (child.stdin!.writable) child.stdin!.write(`${line}\n`); });
   child.stdin!.on("error", () => {});
 
-  const inParser = createLineParser((line) => toClaude(inbound(line)), undefined, Infinity);
+  const inParser = createLineParser((line) => {
+    const extra: string[] = [];
+    toClaude(inbound(line, (frame) => extra.push(frame)));
+    for (const frame of extra) toClaude(frame);
+  }, undefined, Infinity);
   stdin.on("data", inParser.push).on("end", () => { inParser.flush(); if (!child.sendLine) child.stdin!.end(); });
 
   let outBuf = "";
