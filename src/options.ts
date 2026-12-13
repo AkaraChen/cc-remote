@@ -5,7 +5,7 @@ import { LOCAL, PREFIX, READS, REMOVED, widenMatcher } from "./names";
 import { environment } from "./prompt";
 import { localTranscript, mirror } from "./sessions";
 import { daemonEnabled, probeHost, rsh, spawner, uploadTranscript } from "./ssh";
-import { localTools } from "./tools";
+import { localTools, type ToolStash } from "./tools";
 
 type SystemPrompt = Options["systemPrompt"];
 const joinParts = (...parts: (string | undefined)[]) => parts.filter(Boolean).join("\n\n");
@@ -37,6 +37,7 @@ export function remote(host: string) {
       ...(transcript && resume ? [uploadTranscript([...rsh(), "-T", host], resume, cwd, transcript, options.abortController?.signal)] : []),
     ]);
     const forbidBypass = Boolean(probe?.root && !probe.sandbox);
+    const stash: ToolStash = new Map();
     return {
       ...options,
       ...(forbidBypass ? {
@@ -44,10 +45,10 @@ export function remote(host: string) {
         ...(options.permissionMode === "bypassPermissions" ? { permissionMode: "default" as const } : {}),
       } : {}),
       pathToClaudeCodeExecutable: "claude",
-      spawnClaudeCodeProcess: spawner(host, cwd, { CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" }, daemonEnabled() && Boolean(probe?.version), transcript ? resume : undefined),
+      spawnClaudeCodeProcess: spawner(host, cwd, { CLAUDE_CODE_DISABLE_CLAUDE_MDS: "1" }, daemonEnabled() && Boolean(probe?.version), transcript ? resume : undefined, stash),
       additionalDirectories: [],
       systemPrompt: withEnvironment(options.systemPrompt, env),
-      mcpServers: { ...bridgeAll({ ...local, ...options.mcpServers }, cwd, options.abortController?.signal), cc: localTools(cwd) },
+      mcpServers: { ...bridgeAll({ ...local, ...options.mcpServers }, cwd, options.abortController?.signal), cc: localTools(cwd, stash) },
       toolAliases: { ...options.toolAliases, ...Object.fromEntries(LOCAL.map((t) => [t, PREFIX + t])) },
       disallowedTools: [...(options.disallowedTools ?? []), ...REMOVED],
       allowedTools: [...(options.allowedTools ?? []), ...READS.map((t) => PREFIX + t)],

@@ -9,6 +9,7 @@ import {
   grep as makeGrep,
   notebookEdit as makeNotebookEdit,
   read as makeRead,
+  type ToolStash,
   workspace,
   write as makeWrite,
 } from "../src/tools";
@@ -85,7 +86,7 @@ describe("Edit", () => {
 describe("Bash", () => {
   test("merges stdout and stderr and reports exit codes", async () => {
     expect(await call(bash, { command: "echo out; echo err >&2" })).toEqual({ text: "out\nerr", error: false });
-    expect(await call(bash, { command: "echo nope; exit 3" })).toEqual({ text: "nope\nExit code 3", error: true });
+    expect(await call(bash, { command: "echo nope; exit 3" })).toEqual({ text: "Exit code 3\nnope", error: true });
   });
   test("keeps the working directory between calls, per workspace", async () => {
     await call(bash, { command: `mkdir -p sub && cd sub` });
@@ -161,5 +162,193 @@ describe("Notebooks", () => {
     await call(notebookEdit, { notebook_path: file, cell_id: "intro", new_source: "", edit_mode: "delete" });
     expect((await Bun.file(file).json()).cells).toHaveLength(2);
     expect((await call(notebookEdit, { notebook_path: file, cell_id: "nope", new_source: "" })).error).toBe(true);
+  });
+});
+
+describe("structured ToolStash outputs", () => {
+  const stash: ToolStash = new Map();
+  const sWs = workspace(dir);
+  const sBash = makeBash(sWs, stash);
+  const sEdit = makeEdit(sWs, stash);
+  const sGlob = makeGlob(sWs, stash);
+  const sGrep = makeGrep(sWs, stash);
+  const sNb = makeNotebookEdit(sWs, stash);
+  const sRead = makeRead(sWs, stash);
+  const sWrite = makeWrite(sWs, stash);
+  let seq = 0;
+  const invoke = async (t: { handler: (a: any, e: any) => Promise<unknown> }, input: object) => {
+    const id = `req-${++seq}`;
+    const res = (await t.handler(input, { requestId: id })) as Result;
+    return { res, structured: stash.get(id) as any };
+  };
+
+  test("Write stashes create and update FileWriteOutput with 3-line context patch", async () => {
+    const file = join(dir, "stash/write.txt");
+    const created = await invoke(sWrite, { file_path: file, content: "1\n2\n3\n4\n5\n6\n" });
+    expect(created.structured).toEqual({
+      type: "create",
+      filePath: file,
+      content: "1\n2\n3\n4\n5\n6\n",
+      structuredPatch: [],
+      originalFile: null,
+    });
+    const updated = await invoke(sWrite, { file_path: file, content: "1\n2\n3\n4-mod\n5\n6\n" });
+    expect(updated.structured).toMatchObject({
+      type: "update",
+      filePath: file,
+      originalFile: "1\n2\n3\n4\n5\n6\n",
+      content: "1\n2\n3\n4-mod\n5\n6\n",
+    });
+    expect(updated.structured.structuredPatch).toHaveLength(1);
+    expect(updated.structured.structuredPatch[0].lines).toEqual([" 1", " 2", " 3", "-4", "+4-mod", " 5", " 6"]);
+  });
+
+  test("Edit stashes single, replace_all multi-hunk, and new-file patches", async () => {
+    const file = join(dir, "stash/edit.txt");
+    await Bun.write(file, "top x\n2\n3\n4\n5\n6\n7\n8\n9\nbot x\n");
+    const multi = await invoke(sEdit, { file_path: file, old_string: "x", new_string: "Y", replace_all: true });
+    expect(multi.structured.replaceAll).toBe(true);
+    expect(multi.structured.userModified).toBe(false);
+    expect(multi.structured.structuredPatch).toHaveLength(2);
+    expect(multi.structured.structuredPatch[1].newStart).toBe(7);
+
+    const created = join(dir, "stash/edit-new.txt");
+    const c = await invoke(sEdit, { file_path: created, old_string: "", new_string: "hello\n" });
+    expect(c.structured).toMatchObject({
+      filePath: created,
+      oldString: "",
+      newString: "hello\n",
+      originalFile: "",
+      userModified: false,
+      replaceAll: false,
+    });
+    expect(c.structured.structuredPatch[0].lines).toEqual(["+hello"]);
+  });
+
+  test("Read stashes text slice, empty/EOF edge cases, PNG dimensions, and notebooks", async () => {
+    const f = join(dir, "stash/lines.txt");
+    await Bun.write(f, "a\nb\nc\nd\n");
+    const page = await invoke(sRead, { file_path: f, offset: 2, limit: 2 });
+    expect(page.structured).toEqual({
+      type: "text",
+      file: { filePath: f, content: "b\nc", numLines: 2, startLine: 2, totalLines: 5 },
+    });
+
+    const empty = join(dir, "stash/empty.txt");
+    await Bun.write(empty, "");
+    expect((await invoke(sRead, { file_path: empty })).structured).toEqual({
+      type: "text",
+      file: { filePath: empty, content: "", numLines: 1, startLine: 1, totalLines: 1 },
+    });
+
+    expect((await invoke(sRead, { file_path: f, offset: 99 })).structured).toEqual({
+      type: "text",
+      file: { filePath: f, content: "", numLines: 0, startLine: 99, totalLines: 5 },
+    });
+
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+    const pngPath = join(dir, "stash/dot.png");
+    await Bun.write(pngPath, png);
+    expect((await invoke(sRead, { file_path: pngPath })).structured).toEqual({
+      type: "image",
+      file: {
+        base64: png.toString("base64"),
+        type: "image/png",
+        originalSize: png.byteLength,
+        dimensions: { originalWidth: 1, originalHeight: 1, displayWidth: 1, displayHeight: 1 },
+      },
+    });
+
+    const nbPath = join(dir, "stash/s.ipynb");
+    const sampleNb = {
+      nbformat: 4, nbformat_minor: 5, metadata: {},
+      cells: [
+        { id: "intro", cell_type: "markdown", metadata: {}, source: ["# Title\n"] },
+        { id: "calc", cell_type: "code", metadata: {}, execution_count: 1, source: ["1 + 1"],
+          outputs: [{ output_type: "execute_result", data: { "text/plain": ["2"] }, metadata: {}, execution_count: 1 }] },
+      ],
+    };
+    await Bun.write(nbPath, JSON.stringify(sampleNb));
+    const nbRead = await invoke(sRead, { file_path: nbPath });
+    expect(nbRead.structured.type).toBe("notebook");
+    expect(nbRead.structured.file.filePath).toBe(nbPath);
+    expect(nbRead.structured.file.cells).toHaveLength(2);
+  });
+
+  test("Bash separates stdout/stderr on success and omits BashOutput on failure", async () => {
+    const okOut = await invoke(sBash, { command: "echo out-line; echo err-line >&2" });
+    expect(okOut.structured).toEqual({ stdout: "out-line", stderr: "err-line", interrupted: false });
+
+    const quiet = await invoke(sBash, { command: "true" });
+    expect(quiet.res.content[0]?.text).toBe("(No output)");
+    expect(quiet.structured).toEqual({ stdout: "", stderr: "", interrupted: false });
+
+    const fail = await invoke(sBash, { command: "echo boom; exit 4" });
+    expect(fail.res.isError).toBe(true);
+    expect(fail.res.content[0]?.text).toBe("Exit code 4\nboom");
+    expect(fail.structured).toBeUndefined();
+
+    const to = await invoke(sBash, { command: "sleep 10", timeout: 1000 });
+    expect(to.res.isError).toBe(true);
+    expect(to.structured).toBeUndefined();
+  });
+
+  test("Glob, Grep, and NotebookEdit stash structured outputs", async () => {
+    const searchDir = join(dir, "stash-search");
+    await Bun.write(join(searchDir, "one.ts"), "const alpha = 1;\n");
+    const g = await invoke(sGlob, { pattern: "**/*.ts", path: searchDir });
+    expect(g.structured).toMatchObject({
+      numFiles: 1,
+      filenames: [join(searchDir, "one.ts")],
+      truncated: false,
+    });
+    expect(typeof g.structured.durationMs).toBe("number");
+
+    const grFiles = await invoke(sGrep, { pattern: "alpha", path: searchDir });
+    expect(grFiles.structured).toEqual({
+      mode: "files_with_matches",
+      numFiles: 1,
+      filenames: [join(searchDir, "one.ts")],
+    });
+    const grContent = await invoke(sGrep, { pattern: "alpha", path: searchDir, output_mode: "content" });
+    expect(grContent.structured).toEqual({
+      mode: "content",
+      numFiles: 0,
+      filenames: [],
+      content: `${join(searchDir, "one.ts")}:1:const alpha = 1;`,
+      numLines: 1,
+    });
+
+    const nbPath = join(dir, "stash/edit.ipynb");
+    await Bun.write(nbPath, JSON.stringify({
+      nbformat: 4, nbformat_minor: 5, metadata: {},
+      cells: [
+        { id: "intro", cell_type: "markdown", metadata: {}, source: ["# Title\n"] },
+        { id: "calc", cell_type: "code", metadata: {}, execution_count: 1, source: ["1 + 1"],
+          outputs: [{ output_type: "execute_result", data: { "text/plain": ["2"] }, metadata: {}, execution_count: 1 }] },
+      ],
+    }));
+    const rep = await invoke(sNb, { notebook_path: nbPath, cell_id: "calc", new_source: "3 + 3" });
+    expect(rep.structured).toMatchObject({
+      new_source: "3 + 3",
+      old_source: "1 + 1",
+      cell_id: "calc",
+      cell_type: "code",
+      language: "python",
+      edit_mode: "replace",
+      notebook_path: nbPath,
+    });
+    const ins = await invoke(sNb, { notebook_path: nbPath, cell_id: "intro", new_source: "z = 9", cell_type: "code", edit_mode: "insert" });
+    expect(ins.structured.old_source).toBeUndefined();
+    expect(ins.structured.edit_mode).toBe("insert");
+    expect(typeof ins.structured.cell_id).toBe("string");
+
+    const del = await invoke(sNb, { notebook_path: nbPath, cell_id: "intro", new_source: "", edit_mode: "delete" });
+    expect(del.structured).toMatchObject({
+      old_source: "# Title\n",
+      cell_id: "intro",
+      cell_type: "markdown",
+      edit_mode: "delete",
+    });
   });
 });
