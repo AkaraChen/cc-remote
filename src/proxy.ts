@@ -7,18 +7,21 @@ import type {
   SDKControlRequest,
   SDKControlResponse,
   SDKMessage,
+  SDKTaskNotificationMessage,
+  SDKTaskStartedMessage,
   SDKUserMessage,
   SessionStoreEntry,
   SpawnedProcess,
 } from "@anthropic-ai/claude-agent-sdk";
 import type { CallToolRequestParams, JSONRPCMessage } from "@modelcontextprotocol/sdk/types.js";
+import { randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { PassThrough, type Readable, type Writable } from "node:stream";
 import { stableHash } from "stable-hash";
 import { EDITS, LOCAL, PREFIX, READS, strip } from "./names";
 import { SHELL } from "./platform";
 import { projectKey, projectsDir } from "./sessions";
-import type { NotebookCellResult, StashedResult, ToolStash } from "./tools";
+import type { NotebookCellResult, ShellTaskBridge, ShellTaskStatus, StashedResult, TaskOutputSnapshot, ToolStash } from "./tools";
 import { createLineParser } from "./wire";
 
 type Listener = (event: "exit" | "error", listener: (...args: any[]) => void) => unknown;
@@ -36,6 +39,9 @@ export type Session = { cwd: string; hostDir: string; mode: PermissionMode | (st
 const IN_CONTEXT_NOTE = " (file state is current in your context — no need to Read it back)";
 /** Internal local-tool MCP bridge name hidden from `system.init` and `mcp_status`. */
 const BRIDGE_SERVER = "cc";
+/** Synthetic task ID prefix for foreground local shell executions tracked by {@link rewriter}. */
+const LOCAL_TASK_PREFIX = "cc-local-bash-";
+const EMPTY_TASK_OUTPUT: TaskOutputSnapshot = { output: "", total_bytes: 0, truncated: false };
 
 const escape = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const jsonText = (s: string) => JSON.stringify(s).slice(1, -1);
@@ -103,7 +109,7 @@ function withEditDefaults<T>(toolName: string, input: T): T {
 }
 
 /** Rewrites the stream between the SDK and the remote claude, both ways. */
-export function rewriter(s: Session, stash?: ToolStash) {
+export function rewriter(s: Session, stash?: ToolStash, shellTasks?: ShellTaskBridge, emitToSdk?: (line: string) => void) {
   const hostPath = new RegExp(`(?:/[^"\\\\/\\s]+)*/${escape(jsonText(s.hostDir))}(?=["/\\\\\\s]|$)`, "g");
   const local = jsonText(s.cwd), transcripts = join(projectsDir(), projectKey(s.cwd));
   const cwdSlash = s.cwd.endsWith("/") || s.cwd.endsWith("\\") ? s.cwd : `${s.cwd}/`;
@@ -113,12 +119,20 @@ export function rewriter(s: Session, stash?: ToolStash) {
   const editDirs = new Set<string>(), readDirs = new Set<string>(), readFiles = new Set<string>();
   const pending: PendingToolUse[] = [];
   const toolUseToReqId = new Map<string, string>();
+  const reqIdToToolUse = new Map<string, string>();
+  const toolUseParent = new Map<string, string>();
+  const agentToolUseToTaskId = new Map<string, string>();
+  const activeTasks = new Map<string, { toolUseId: string; description: string; readOutput: () => TaskOutputSnapshot }>();
+  const reqIdToTaskId = new Map<string, string>();
   const resolved = new Map<string, StashedResult>();
   const editInContext = new Map<string, boolean>();
+  let sessionId = "";
+  let localTaskSeq = 0;
 
-  const recordToolUse = (id: string, rawName: string, input: unknown) => {
+  const recordToolUse = (id: string, rawName: string, input: unknown, parentToolUseId?: string | null) => {
     const name = rawName.startsWith(PREFIX) ? rawName.slice(PREFIX.length) : rawName;
     if (!LOCAL.includes(name)) return;
+    if (parentToolUseId) toolUseParent.set(id, parentToolUseId);
     const inputHash = stableHash(input ?? {});
     const existing = pending.find((p) => p.id === id);
     if (existing) { existing.inputHash = inputHash; return; }
@@ -136,20 +150,73 @@ export function rewriter(s: Session, stash?: ToolStash) {
     const params = msg.params as CallToolRequestParams | undefined;
     const toolName = params?.name ?? "";
     const metaTuId = params?._meta?.["claudecode/toolUseId"];
+    let toolUseId: string | undefined;
     if (typeof metaTuId === "string" && metaTuId) {
       const idx = pending.findIndex((p) => p.id === metaTuId);
       if (idx >= 0) pending.splice(idx, 1);
-      toolUseToReqId.set(metaTuId, reqId);
-      return;
+      toolUseId = metaTuId;
+    } else {
+      const argHash = stableHash(params?.arguments ?? {});
+      let idx = pending.findIndex((p) => p.name === toolName && p.inputHash === argHash);
+      if (idx < 0) idx = pending.findIndex((p) => p.name === toolName);
+      if (idx >= 0) {
+        const [hit] = pending.splice(idx, 1);
+        toolUseId = hit!.id;
+      }
     }
-    const argHash = stableHash(params?.arguments ?? {});
-    let idx = pending.findIndex((p) => p.name === toolName && p.inputHash === argHash);
-    if (idx < 0) idx = pending.findIndex((p) => p.name === toolName);
-    if (idx >= 0) {
-      const [hit] = pending.splice(idx, 1);
-      toolUseToReqId.set(hit!.id, reqId);
-    }
+    if (!toolUseId) return;
+    toolUseToReqId.set(toolUseId, reqId);
+    if (toolName === SHELL) reqIdToToolUse.set(reqId, toolUseId);
   };
+
+  shellTasks?.bind({
+    onStart: (reqId, description, readOutput) => {
+      const toolUseId = reqIdToToolUse.get(reqId);
+      if (!toolUseId || !emitToSdk) return;
+      const parentToolUseId = toolUseParent.get(toolUseId);
+      const parentTaskId = parentToolUseId ? agentToolUseToTaskId.get(parentToolUseId) : undefined;
+      if (parentToolUseId && !parentTaskId) return;
+      const taskId = `${LOCAL_TASK_PREFIX}${++localTaskSeq}-${randomUUID().slice(0, 8)}`;
+      activeTasks.set(taskId, { toolUseId, description, readOutput });
+      reqIdToTaskId.set(reqId, taskId);
+      const started: SDKTaskStartedMessage = {
+        type: "system",
+        subtype: "task_started",
+        task_id: taskId,
+        tool_use_id: toolUseId,
+        description,
+        is_backgrounded: false,
+        task_type: "local_bash",
+        ...(parentTaskId ? { parent_task_id: parentTaskId } : {}),
+        uuid: randomUUID(),
+        session_id: sessionId,
+      };
+      emitToSdk(JSON.stringify(started));
+    },
+    onFinish: (reqId, status: ShellTaskStatus, durationMs) => {
+      reqIdToToolUse.delete(reqId);
+      const taskId = reqIdToTaskId.get(reqId);
+      if (!taskId) return;
+      reqIdToTaskId.delete(reqId);
+      const task = activeTasks.get(taskId);
+      activeTasks.delete(taskId);
+      if (task) toolUseParent.delete(task.toolUseId);
+      if (!task || !emitToSdk) return;
+      const done: SDKTaskNotificationMessage = {
+        type: "system",
+        subtype: "task_notification",
+        task_id: taskId,
+        tool_use_id: task.toolUseId,
+        status,
+        output_file: "",
+        summary: task.description,
+        duration_ms: durationMs,
+        uuid: randomUUID(),
+        session_id: sessionId,
+      };
+      emitToSdk(JSON.stringify(done));
+    },
+  });
 
   /** Consumes a stashed MCP result once and caches it per `tool_use_id` for `PostToolUse`, `user`, and `transcript_mirror`. */
   const resolveResult = (toolUseId: string): StashedResult | undefined => {
@@ -161,6 +228,7 @@ export function rewriter(s: Session, stash?: ToolStash) {
     if (!entry) return undefined;
     stash.delete(reqId);
     toolUseToReqId.delete(toolUseId);
+    reqIdToToolUse.delete(reqId);
     resolved.set(toolUseId, entry);
     return entry;
   };
@@ -248,7 +316,7 @@ export function rewriter(s: Session, stash?: ToolStash) {
     for (const block of frame.message?.content ?? []) {
       if (block.type !== "tool_use") continue;
       // Record raw pre-default input first so (name, stableHash(arguments)) matches the subsequent MCP tools/call.
-      recordToolUse(block.id, block.name, block.input);
+      recordToolUse(block.id, block.name, block.input, frame.parent_tool_use_id);
       const normalized = withEditDefaults(block.name, block.input);
       if (normalized !== block.input) {
         block.input = normalized;
@@ -322,11 +390,16 @@ export function rewriter(s: Session, stash?: ToolStash) {
     if (!text.startsWith("{")) return text;
 
     const m = JSON.parse(text) as OutboundFrame;
+    if ("session_id" in m && typeof m.session_id === "string" && m.session_id) sessionId = m.session_id;
     switch (m.type) {
       // Raw streaming SSE token/input deltas carry partial fragments and need no proxy rewriting.
       case "stream_event":
         return text;
       case "system":
+        if (m.subtype === "task_started" && m.tool_use_id && m.task_id) {
+          agentToolUseToTaskId.set(m.tool_use_id, m.task_id);
+          return text;
+        }
         if (m.subtype !== "init" || !Array.isArray(m.mcp_servers)) return text;
         m.mcp_servers = m.mcp_servers.filter((srv) => srv.name !== BRIDGE_SERVER);
         return JSON.stringify(m);
@@ -340,6 +413,15 @@ export function rewriter(s: Session, stash?: ToolStash) {
       case "assistant":
         return rewriteAssistant(m) ? JSON.stringify(m) : text;
       case "user": {
+        if (Array.isArray(m.message?.content)) {
+          for (const b of m.message.content) {
+            if (b.type === "tool_result" && b.tool_use_id) {
+              toolUseParent.delete(b.tool_use_id);
+              const reqId = toolUseToReqId.get(b.tool_use_id);
+              if (reqId !== undefined && !reqIdToTaskId.has(reqId)) reqIdToToolUse.delete(reqId);
+            }
+          }
+        }
         const structured = rewriteUserToolResult(m.message?.content, true);
         if (structured === undefined) return text;
         m.tool_use_result = structured;
@@ -389,10 +471,24 @@ export function rewriter(s: Session, stash?: ToolStash) {
     }
   }
 
-  function inbound(line: string): string {
+  function inbound(line: string): string;
+  function inbound(line: string, reply: (line: string) => void): string | null;
+  function inbound(line: string, reply?: (line: string) => void): string | null {
     if (!line.startsWith("{")) return line;
     const m = JSON.parse(line) as InboundFrame;
     if (m.type === "control_request" && m.request?.subtype === "set_permission_mode") s.mode = m.request.mode;
+    if (m.type === "control_request" && m.request?.subtype === "get_task_output" && reply) {
+      const taskId = m.request.task_id;
+      if (activeTasks.has(taskId) || taskId.startsWith(LOCAL_TASK_PREFIX)) {
+        const payload = activeTasks.get(taskId)?.readOutput() ?? EMPTY_TASK_OUTPUT;
+        reply(JSON.stringify({
+          type: "control_response",
+          response: { subtype: "success", request_id: m.request_id, response: payload },
+        }));
+        return null;
+      }
+      return line;
+    }
     if (m.type !== "control_response" || m.response?.subtype !== "success") return line;
 
     const payload = m.response.response as { updatedPermissions?: PermissionUpdate[] } | undefined;
@@ -425,22 +521,40 @@ export function rewriter(s: Session, stash?: ToolStash) {
 }
 
 /** Wraps the ssh process so the SDK reads and writes through the rewriter. */
-export function proxy(child: SpawnLike, s: Session, stash?: ToolStash): SpawnedProcess {
-  const { outbound, inbound } = rewriter(s, stash), stdin = new PassThrough(), stdout = new PassThrough();
+export function proxy(child: SpawnLike, s: Session, stash?: ToolStash, shellTasks?: ShellTaskBridge): SpawnedProcess {
+  const stdin = new PassThrough(), stdout = new PassThrough();
   const toClaude = child.sendLine ?? ((line: string) => { if (child.stdin!.writable) child.stdin!.write(`${line}\n`); });
   child.stdin!.on("error", () => {});
 
-  const inParser = createLineParser((line) => toClaude(inbound(line)), undefined, Infinity);
+  let outBuf = "";
+  let stdoutEnded = false;
+  const flushOut = () => { if (outBuf && !stdoutEnded) { stdout.write(outBuf); outBuf = ""; } };
+  const emitToSdk = (line: string) => {
+    if (stdoutEnded) return;
+    flushOut();
+    stdout.write(`${line}\n`);
+  };
+  const endOut = () => {
+    if (stdoutEnded) return;
+    flushOut();
+    stdoutEnded = true;
+    shellTasks?.bind(undefined);
+    stdout.end();
+  };
+
+  const { outbound, inbound } = rewriter(s, stash, shellTasks, emitToSdk);
+  const inParser = createLineParser((line) => {
+    const next = inbound(line, emitToSdk);
+    if (next !== null) toClaude(next);
+  }, undefined, Infinity);
   stdin.on("data", inParser.push).on("end", () => { inParser.flush(); if (!child.sendLine) child.stdin!.end(); });
 
-  let outBuf = "";
-  const flushOut = () => { if (outBuf) { stdout.write(outBuf); outBuf = ""; } };
   const onOutLine = (line: string) => { const out = outbound(line, toClaude); if (out !== null) outBuf += `${out}\n`; };
-  if (child.onLine) child.onLine(onOutLine, flushOut, () => { flushOut(); stdout.end(); });
+  if (child.onLine) child.onLine(onOutLine, flushOut, endOut);
   else {
     const outParser = createLineParser(onOutLine, undefined, Infinity);
     child.stdout!.on("data", (c: Buffer) => { outParser.push(c); flushOut(); })
-      .on("end", () => { outParser.flush(); flushOut(); stdout.end(); });
+      .on("end", () => { outParser.flush(); endOut(); });
   }
   return {
     stdin, stdout,

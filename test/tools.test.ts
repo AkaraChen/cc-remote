@@ -4,12 +4,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   bash as makeBash,
+  createShellTaskBridge,
   edit as makeEdit,
   glob as makeGlob,
   grep as makeGrep,
   notebookEdit as makeNotebookEdit,
   read as makeRead,
+  type ShellTaskStatus,
   type StashedResult,
+  TASK_OUTPUT_TAIL_BYTES,
+  TaskOutputBuffer,
+  type TaskOutputSnapshot,
   type ToolStash,
   workspace,
   write as makeWrite,
@@ -366,5 +371,147 @@ describe("structured ToolStash outputs", () => {
       cell_type: "markdown",
       edit_mode: "delete",
     });
+  });
+});
+
+describe("TaskOutputBuffer and ShellTaskBridge", () => {
+  test("tracks incremental output, multi-byte UTF-8 splits, and 8 KiB rolling tail truncation", () => {
+    const buf = new TaskOutputBuffer();
+    expect(buf.snapshot()).toEqual({ output: "", total_bytes: 0, truncated: false });
+
+    const euro = Buffer.from("€", "utf8"); // 3 bytes: E2 82 AC
+    buf.append(Buffer.from("hi-"));
+    buf.append(euro.subarray(0, 2));
+    const mid = buf.snapshot();
+    expect(mid.total_bytes).toBe(5);
+    expect(mid.truncated).toBe(false);
+    expect(mid.output.endsWith("\uFFFD")).toBe(true);
+
+    buf.append(euro.subarray(2));
+    expect(buf.snapshot()).toEqual({ output: "hi-€", total_bytes: 6, truncated: false });
+
+    const over = TASK_OUTPUT_TAIL_BYTES + 128;
+    const filler = Buffer.alloc(over, 0x61); // 'a'
+    filler.write("END!", over - 4);
+    buf.append(filler);
+    const snap = buf.snapshot();
+    expect(snap.truncated).toBe(true);
+    expect(snap.total_bytes).toBe(6 + over);
+    expect(Buffer.byteLength(snap.output, "utf8")).toBe(TASK_OUTPUT_TAIL_BYTES);
+    expect(snap.output.endsWith("END!")).toBe(true);
+
+    buf.append(Buffer.from("tail-line\n"));
+    const smallWrap = buf.snapshot();
+    expect(smallWrap.truncated).toBe(true);
+    expect(smallWrap.total_bytes).toBe(6 + over + 10);
+    expect(Buffer.byteLength(smallWrap.output, "utf8")).toBe(TASK_OUTPUT_TAIL_BYTES);
+    expect(smallWrap.output.endsWith("END!tail-line\n")).toBe(true);
+  });
+
+  test("streams live stdout/stderr snapshots before command exit and settles cleanly across outcomes", async () => {
+    const stash: ToolStash = new Map();
+    const bridge = createShellTaskBridge();
+    const events: {
+      kind: "start" | "finish";
+      reqId: string;
+      description?: string;
+      status?: ShellTaskStatus;
+      durationMs?: number;
+      readOutput?: () => TaskOutputSnapshot;
+      at: number;
+    }[] = [];
+    bridge.bind({
+      onStart: (reqId, description, readOutput) => events.push({ kind: "start", reqId, description, readOutput, at: Date.now() }),
+      onFinish: (reqId, status, durationMs) => events.push({ kind: "finish", reqId, status, durationMs, at: Date.now() }),
+    });
+
+    const liveBash = makeBash(workspace(dir), stash, bridge);
+    const runBash = (input: object, extra: object) =>
+      (liveBash as unknown as { handler: (a: any, e: any) => Promise<Result> }).handler(input, extra);
+
+    // 1. Segmented foreground command: poll mid-flight before second chunk arrives
+    const runPromise = runBash(
+      { command: "printf 'first\\n'; sleep 0.35; printf 'second\\n'", description: "Segmented" },
+      { requestId: "req-seg" },
+    );
+
+    let midSnap: TaskOutputSnapshot | undefined;
+    for (let i = 0; i < 20; i++) {
+      const startEvt = events.find((e) => e.kind === "start" && e.reqId === "req-seg");
+      if (startEvt?.readOutput) {
+        const snap = startEvt.readOutput();
+        if (snap.output.includes("first")) {
+          midSnap = snap;
+          break;
+        }
+      }
+      await Bun.sleep(25);
+    }
+    expect(midSnap).toBeDefined();
+    expect(midSnap!.output).toBe("first\n");
+    expect(events.some((e) => e.kind === "finish" && e.reqId === "req-seg")).toBe(false);
+
+    const res = await runPromise;
+    expect(res.isError).toBeUndefined();
+    expect(res.content[0]?.text).toBe("first\nsecond");
+    expect(stash.get("req-seg")).toEqual({
+      tool: "Bash",
+      output: { stdout: "first\nsecond", stderr: "", interrupted: false },
+    });
+    const fin = events.find((e) => e.kind === "finish" && e.reqId === "req-seg");
+    expect(fin?.status).toBe("completed");
+    expect(typeof fin?.durationMs).toBe("number");
+
+    // 2. Failing foreground command reports status "failed" and preserves stderr separation
+    const failRes = await runBash(
+      { command: "echo out-msg; echo err-msg >&2; exit 2" },
+      { requestId: "req-fail" },
+    );
+    expect(failRes.isError).toBe(true);
+    expect(failRes.content[0]?.text).toBe("Exit code 2\nout-msg\nerr-msg");
+    expect(events.find((e) => e.kind === "finish" && e.reqId === "req-fail")?.status).toBe("failed");
+
+    // 3. Aborted foreground command reports status "stopped"
+    const ac = new AbortController();
+    const abortPromise = runBash(
+      { command: "echo start-abort; sleep 10" },
+      { requestId: "req-abort", signal: ac.signal },
+    );
+    await Bun.sleep(100);
+    ac.abort();
+    await abortPromise;
+    expect(events.find((e) => e.kind === "finish" && e.reqId === "req-abort")?.status).toBe("stopped");
+
+    // 4. Timed out command reports status "failed"
+    const toRes = await runBash(
+      { command: "sleep 10", timeout: 1000 },
+      { requestId: "req-timeout" },
+    );
+    expect(toRes.isError).toBe(true);
+    expect(events.find((e) => e.kind === "finish" && e.reqId === "req-timeout")?.status).toBe("failed");
+
+    // 5. run_in_background does not register a foreground shell task
+    const bgCountBefore = events.length;
+    const bgRes = await runBash(
+      { command: "echo bg; sleep 5", run_in_background: true },
+      { requestId: "req-bg" },
+    );
+    const bgPid = Number(bgRes.content[0]?.text?.match(/ID: (\d+)/)?.[1]);
+    if (bgPid > 0) try { process.kill(-bgPid, "SIGKILL"); } catch {}
+    expect(events.length).toBe(bgCountBefore);
+
+    // 6. Output exceeding MAX_OUTPUT still preserves MAX_OUTPUT cap while TaskOutputBuffer keeps tailing
+    const overRes = await runBash(
+      { command: `${JSON.stringify(process.execPath)} -e 'process.stdout.write("x".repeat(35000))'` },
+      { requestId: "req-max" },
+    );
+    expect(overRes.content[0]?.text).toContain("... [output truncated]");
+    const maxEntry = stash.get("req-max");
+    expect(maxEntry?.tool).toBe("Bash");
+    if (maxEntry?.tool === "Bash") {
+      expect(maxEntry.output.stdout.endsWith("... [output truncated]")).toBe(true);
+    }
+    const maxStart = events.find((e) => e.kind === "start" && e.reqId === "req-max");
+    expect(maxStart?.readOutput?.().total_bytes).toBe(35_000);
   });
 });

@@ -1,9 +1,11 @@
 import type { FileEditOutput } from "@anthropic-ai/claude-agent-sdk/sdk-tools";
 import { describe, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
+import { PassThrough } from "node:stream";
 import { join } from "node:path";
 import { strip, widenMatcher } from "../src/names";
-import { commandPrefix, rewriter, type Session } from "../src/proxy";
-import type { LocalReadOutput, ToolStash } from "../src/tools";
+import { commandPrefix, proxy, rewriter, type Session, type SpawnLike } from "../src/proxy";
+import { createShellTaskBridge, type LocalReadOutput, type ToolStash } from "../src/tools";
 import { projectKey, projectsDir } from "../src/sessions";
 import { quote, remoteCommand, rsh } from "../src/ssh";
 
@@ -278,6 +280,224 @@ describe("rewriter", () => {
       request: { subtype: "hook_callback", callback_id: "cb", tool_use_id: "tu_e", input: { hook_event_name: "PostToolUse", tool_name: "mcp__cc__Edit", tool_response: "raw" } },
     }), () => {})!);
     expect(hook.request.input.tool_response).toEqual(st);
+  });
+
+  test("synthesizes task_started / get_task_output / task_notification for foreground Bash and handles subagents and late polls", () => {
+    const stash: ToolStash = new Map();
+    const bridge = createShellTaskBridge();
+    const emitted: any[] = [];
+    const r = rewriter(session(), stash, bridge, (line) => emitted.push(JSON.parse(line)));
+
+    // Establish session_id via system:init
+    r.outbound(JSON.stringify({ type: "system", subtype: "init", session_id: "sess-1", mcp_servers: [] }), () => {});
+
+    // Top-level Bash tool_use -> mcp_message -> bridge.start -> get_task_output -> bridge.finish -> late get_task_output
+    r.outbound(JSON.stringify({
+      type: "assistant",
+      session_id: "sess-1",
+      parent_tool_use_id: null,
+      message: { role: "assistant", content: [{ type: "tool_use", id: "tu_bash1", name: "mcp__cc__Bash", input: { command: "echo hi" } }] },
+    }), () => {});
+    r.outbound(JSON.stringify({
+      type: "control_request",
+      request_id: "cm1",
+      request: {
+        subtype: "mcp_message",
+        server_name: "cc",
+        message: { jsonrpc: "2.0", id: 301, method: "tools/call", params: { name: "Bash", arguments: { command: "echo hi" }, _meta: { "claudecode/toolUseId": "tu_bash1" } } },
+      },
+    }), () => {});
+
+    let liveText = "part-1\n";
+    bridge.start("301", "Run echo", () => ({
+      output: liveText,
+      total_bytes: Buffer.byteLength(liveText),
+      truncated: false,
+    }));
+
+    expect(emitted).toHaveLength(1);
+    const started = emitted[0];
+    expect(started).toMatchObject({
+      type: "system",
+      subtype: "task_started",
+      tool_use_id: "tu_bash1",
+      description: "Run echo",
+      is_backgrounded: false,
+      task_type: "local_bash",
+      session_id: "sess-1",
+    });
+    expect(started.parent_task_id).toBeUndefined();
+    const taskId = started.task_id as string;
+    expect(taskId.startsWith("cc-local-bash-")).toBe(true);
+
+    // Intercept matching get_task_output without forwarding to remote claude
+    const inboundOut = r.inbound(
+      JSON.stringify({ type: "control_request", request_id: "g1", request: { subtype: "get_task_output", task_id: taskId } }),
+      (line) => emitted.push(JSON.parse(line)),
+    );
+    expect(inboundOut).toBeNull();
+    expect(emitted[1]).toEqual({
+      type: "control_response",
+      response: { subtype: "success", request_id: "g1", response: { output: "part-1\n", total_bytes: 7, truncated: false } },
+    });
+
+    // Non-local task_id passes through to remote claude untouched
+    const remoteReq = JSON.stringify({ type: "control_request", request_id: "g_rem", request: { subtype: "get_task_output", task_id: "b123remote" } });
+    expect(r.inbound(remoteReq, () => { throw new Error("should not reply locally"); })).toBe(remoteReq);
+
+    // Finish emits task_notification
+    bridge.finish("301", "completed", 1234);
+    expect(emitted[2]).toMatchObject({
+      type: "system",
+      subtype: "task_notification",
+      task_id: taskId,
+      tool_use_id: "tu_bash1",
+      status: "completed",
+      output_file: "",
+      summary: "Run echo",
+      duration_ms: 1234,
+      session_id: "sess-1",
+    });
+
+    // Late get_task_output after finish still intercepts locally with empty snapshot
+    const lateOut = r.inbound(
+      JSON.stringify({ type: "control_request", request_id: "g_late", request: { subtype: "get_task_output", task_id: taskId } }),
+      (line) => emitted.push(JSON.parse(line)),
+    );
+    expect(lateOut).toBeNull();
+    expect(emitted[3]).toEqual({
+      type: "control_response",
+      response: { subtype: "success", request_id: "g_late", response: { output: "", total_bytes: 0, truncated: false } },
+    });
+
+    // Subagent Bash propagates parent_task_id when known, and skips when parent agent task is unknown
+    r.outbound(JSON.stringify({
+      type: "system",
+      subtype: "task_started",
+      task_id: "agent_task_9",
+      tool_use_id: "tu_agent_9",
+      task_type: "local_agent",
+      description: "Subagent",
+      session_id: "sess-1",
+    }), () => {});
+    r.outbound(JSON.stringify({
+      type: "assistant",
+      session_id: "sess-1",
+      parent_tool_use_id: "tu_agent_9",
+      message: { role: "assistant", content: [{ type: "tool_use", id: "tu_sub_bash", name: "mcp__cc__Bash", input: { command: "pwd" } }] },
+    }), () => {});
+    r.outbound(JSON.stringify({
+      type: "control_request",
+      request_id: "cm2",
+      request: {
+        subtype: "mcp_message",
+        server_name: "cc",
+        message: { jsonrpc: "2.0", id: 302, method: "tools/call", params: { name: "Bash", arguments: { command: "pwd" }, _meta: { "claudecode/toolUseId": "tu_sub_bash" } } },
+      },
+    }), () => {});
+    bridge.start("302", "Sub bash", () => ({ output: "", total_bytes: 0, truncated: false }));
+    expect(emitted[4]).toMatchObject({
+      type: "system",
+      subtype: "task_started",
+      tool_use_id: "tu_sub_bash",
+      parent_task_id: "agent_task_9",
+    });
+    bridge.finish("302", "completed", 10);
+
+    // Unknown parent agent tool_use_id does not emit a misrouted root task
+    r.outbound(JSON.stringify({
+      type: "assistant",
+      session_id: "sess-1",
+      parent_tool_use_id: "tu_unknown_agent",
+      message: { role: "assistant", content: [{ type: "tool_use", id: "tu_orphan_bash", name: "mcp__cc__Bash", input: { command: "pwd" } }] },
+    }), () => {});
+    r.outbound(JSON.stringify({
+      type: "control_request",
+      request_id: "cm3",
+      request: {
+        subtype: "mcp_message",
+        server_name: "cc",
+        message: { jsonrpc: "2.0", id: 303, method: "tools/call", params: { name: "Bash", arguments: { command: "pwd" }, _meta: { "claudecode/toolUseId": "tu_orphan_bash" } } },
+      },
+    }), () => {});
+    const beforeOrphan = emitted.length;
+    bridge.start("303", "Orphan", () => ({ output: "", total_bytes: 0, truncated: false }));
+    expect(emitted.length).toBe(beforeOrphan);
+  });
+
+  test("proxy delivers synthetic task frames over stdout and intercepts inbound get_task_output safely", async () => {
+    const childStdin = new PassThrough();
+    const childStdout = new PassThrough();
+    const events = new EventEmitter();
+    const fakeChild: SpawnLike = {
+      stdin: childStdin,
+      stdout: childStdout,
+      killed: false,
+      exitCode: null,
+      kill: () => true,
+      on: (e, l) => events.on(e, l),
+      once: (e, l) => events.once(e, l),
+      off: (e, l) => events.off(e, l),
+    };
+    const bridge = createShellTaskBridge();
+    const wrapped = proxy(fakeChild, session(), new Map(), bridge);
+
+    const sdkRead: any[] = [];
+    const childReceived: any[] = [];
+    let outBuf = "";
+    wrapped.stdout!.on("data", (chunk: Buffer) => {
+      outBuf += chunk.toString("utf8");
+      for (let nl = outBuf.indexOf("\n"); nl >= 0; nl = outBuf.indexOf("\n")) {
+        const line = outBuf.slice(0, nl);
+        outBuf = outBuf.slice(nl + 1);
+        if (line) sdkRead.push(JSON.parse(line));
+      }
+    });
+    let inBuf = "";
+    childStdin.on("data", (chunk: Buffer) => {
+      inBuf += chunk.toString("utf8");
+      for (let nl = inBuf.indexOf("\n"); nl >= 0; nl = inBuf.indexOf("\n")) {
+        const line = inBuf.slice(0, nl);
+        inBuf = inBuf.slice(nl + 1);
+        if (line) childReceived.push(JSON.parse(line));
+      }
+    });
+
+    childStdout.write(JSON.stringify({ type: "system", subtype: "init", session_id: "s-proxy", mcp_servers: [] }) + "\n");
+    childStdout.write(JSON.stringify({
+      type: "assistant",
+      session_id: "s-proxy",
+      message: { role: "assistant", content: [{ type: "tool_use", id: "tu_p1", name: "mcp__cc__Bash", input: { command: "echo ok" } }] },
+    }) + "\n");
+    childStdout.write(JSON.stringify({
+      type: "control_request",
+      request_id: "mcp1",
+      request: { subtype: "mcp_message", server_name: "cc", message: { jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "Bash", arguments: { command: "echo ok" } } } },
+    }) + "\n");
+    await Bun.sleep(20);
+
+    bridge.start("9", "Echo ok", () => ({ output: "chunk-a\n", total_bytes: 8, truncated: false }));
+    await Bun.sleep(20);
+    const taskStart = sdkRead.find((m) => m.type === "system" && m.subtype === "task_started");
+    expect(taskStart).toBeDefined();
+
+    wrapped.stdin!.write(JSON.stringify({ type: "control_request", request_id: "poll-1", request: { subtype: "get_task_output", task_id: taskStart.task_id } }) + "\n");
+    await Bun.sleep(20);
+    expect(childReceived).toEqual([]);
+    expect(sdkRead.find((m) => m.type === "control_response" && m.response?.request_id === "poll-1")?.response?.response).toEqual({
+      output: "chunk-a\n",
+      total_bytes: 8,
+      truncated: false,
+    });
+
+    bridge.finish("9", "completed", 50);
+    await Bun.sleep(20);
+    expect(sdkRead.some((m) => m.type === "system" && m.subtype === "task_notification" && m.task_id === taskStart.task_id)).toBe(true);
+
+    childStdout.end();
+    await Bun.sleep(20);
+    // Calling finish/start after stream end does not throw ERR_STREAM_WRITE_AFTER_END
+    expect(() => bridge.start("10", "after end", () => ({ output: "", total_bytes: 0, truncated: false }))).not.toThrow();
   });
 });
 

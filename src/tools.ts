@@ -59,6 +59,64 @@ export type StashedResult =
 /** Per-session map from MCP `tools/call` JSON-RPC `requestId` to its native structured output. */
 export type ToolStash = Map<string, StashedResult>;
 
+/** Maximum trailing output bytes returned per `get_task_output` snapshot (matching Claude CLI's 8 KiB tail). */
+export const TASK_OUTPUT_TAIL_BYTES = 8 * 1024;
+/** Live output snapshot matching `SDKControlGetTaskOutputResponse`. */
+export type TaskOutputSnapshot = { output: string; total_bytes: number; truncated: boolean };
+/** Terminal status reported when a foreground shell command finishes. */
+export type ShellTaskStatus = "completed" | "failed" | "stopped";
+/** Proxy-side observer notified when a foreground local shell tool call starts and finishes. */
+export type ShellTaskObserver = {
+  onStart: (reqId: string, description: string, readOutput: () => TaskOutputSnapshot) => void;
+  onFinish: (reqId: string, status: ShellTaskStatus, durationMs: number) => void;
+};
+/** Per-session bridge connecting local `shellTool` runs with `proxy.ts` SDK task frames. */
+export type ShellTaskBridge = {
+  bind: (observer?: ShellTaskObserver) => void;
+  start: (reqId: string, description: string, readOutput: () => TaskOutputSnapshot) => void;
+  finish: (reqId: string, status: ShellTaskStatus, durationMs: number) => void;
+};
+
+/** Creates a {@link ShellTaskBridge} for a remote session. */
+export function createShellTaskBridge(): ShellTaskBridge {
+  let observer: ShellTaskObserver | undefined;
+  return {
+    bind: (next) => { observer = next; },
+    start: (reqId, description, readOutput) => { observer?.onStart(reqId, description, readOutput); },
+    finish: (reqId, status, durationMs) => { observer?.onFinish(reqId, status, durationMs); },
+  };
+}
+
+/** Rolling tail buffer matching Claude CLI's 8 KiB `get_task_output` response semantics. */
+export class TaskOutputBuffer {
+  private tail = Buffer.alloc(0);
+  private totalBytes = 0;
+
+  append(chunk: Uint8Array): void {
+    if (chunk.byteLength === 0) return;
+    this.totalBytes += chunk.byteLength;
+    if (chunk.byteLength >= TASK_OUTPUT_TAIL_BYTES) {
+      this.tail = Buffer.from(chunk.subarray(chunk.byteLength - TASK_OUTPUT_TAIL_BYTES));
+      return;
+    }
+    const combinedLen = this.tail.byteLength + chunk.byteLength;
+    if (combinedLen <= TASK_OUTPUT_TAIL_BYTES) {
+      this.tail = Buffer.concat([this.tail, chunk], combinedLen);
+      return;
+    }
+    const drop = combinedLen - TASK_OUTPUT_TAIL_BYTES;
+    this.tail = Buffer.concat([this.tail.subarray(drop), chunk], TASK_OUTPUT_TAIL_BYTES);
+  }
+
+  snapshot(): TaskOutputSnapshot {
+    return {
+      output: this.tail.toString("utf8"),
+      total_bytes: this.totalBytes,
+      truncated: this.totalBytes > this.tail.byteLength,
+    };
+  }
+}
+
 export const workspace = (root: string): Workspace => ({ root, cwd: root });
 export const abs = (ws: Workspace, p: string) =>
   p === "~" || p.startsWith("~/") || p.startsWith("~\\") ? resolve(home, p.slice(2)) : isAbsolute(p) ? p : resolve(ws.root, p);
@@ -69,7 +127,12 @@ export { ok, err };
 
 /** Runtime subset of MCP `RequestHandlerExtra`; `@anthropic-ai/claude-agent-sdk` types `extra` as `unknown`. */
 type McpExtra = { requestId?: RequestId; signal?: AbortSignal };
-type ToolContext = { signal?: AbortSignal; stashResult: (result: StashedResult) => void };
+type ToolContext = {
+  signal?: AbortSignal;
+  requestId?: string;
+  stashResult: (result: StashedResult) => void;
+  shellTasks?: ShellTaskBridge;
+};
 type McpTextOrImage = { type: "text"; text: string } | { type: "image"; data: string; mimeType: string };
 
 const RO: ToolAnnotations = { readOnlyHint: true };
@@ -130,17 +193,18 @@ function defineTool<Schema extends Record<string, z.ZodType>>(
   handler: (args: z.infer<z.ZodObject<Schema>>, ws: Workspace, ctx: ToolContext) => Promise<CallToolResult>,
   annotations?: ToolAnnotations,
 ) {
-  return (ws: Workspace, stash?: ToolStash) =>
+  return (ws: Workspace, stash?: ToolStash, shellTasks?: ShellTaskBridge) =>
     tool(
       name,
       description,
       schema,
       (args, rawExtra) => {
         const extra = rawExtra as McpExtra | undefined;
+        const requestId = extra?.requestId !== undefined ? String(extra.requestId) : undefined;
         const stashResult = (result: StashedResult) => {
-          if (stash && extra?.requestId !== undefined) stash.set(String(extra.requestId), result);
+          if (stash && requestId !== undefined) stash.set(requestId, result);
         };
-        return handler(args as z.infer<z.ZodObject<Schema>>, ws, { signal: extra?.signal, stashResult });
+        return handler(args as z.infer<z.ZodObject<Schema>>, ws, { signal: extra?.signal, requestId, stashResult, shellTasks });
       },
       annotations ? { annotations } : undefined,
     );
@@ -561,7 +625,7 @@ function shellTool(spec: { name: string; description: string; argv: (c: string) 
       description: z.string().optional().describe("Clear, concise description of what this command does in 5-10 words"),
       run_in_background: z.boolean().optional().describe("Set to true to run in background and read the returned output file"),
     },
-    async ({ command, timeout, run_in_background }, ws, { signal, stashResult }) => {
+    async ({ command, timeout, run_in_background, description }, ws, { signal, requestId, stashResult, shellTasks }) => {
       const argv = spec.argv(command);
       if (run_in_background) {
         const output = join(TMP, `cc-remote-bg-${process.pid}-${Date.now()}.log`), fd = openSync(output, "a");
@@ -576,9 +640,15 @@ function shellTool(spec: { name: string; description: string; argv: (c: string) 
       const limit = Math.min(Math.max(timeout ?? 120_000, 1_000), 600_000);
       const pwdFile = join(TMP, `cc-remote-pwd-${process.pid}-${++calls}`), proc = spawnShell(argv, ws, pwdFile, "pipe");
       groups.add(proc.pid);
-      let timedOut = false;
+      let timedOut = false, aborted = false;
+      let code = 1;
+      const startedAt = Date.now();
+      const outputBuffer = new TaskOutputBuffer();
       const timer = setTimeout(() => { timedOut = true; killGroup(proc.pid); }, limit);
-      signal?.addEventListener("abort", () => killGroup(proc.pid));
+      const onAbort = () => { aborted = true; killGroup(proc.pid); };
+      signal?.addEventListener("abort", onAbort, { once: true });
+      if (signal?.aborted) onAbort();
+      if (requestId) shellTasks?.start(requestId, description || command, () => outputBuffer.snapshot());
 
       // Keep stdout and stderr separate so structured BashOutput matches native CLI instead of merging streams via `2>&1`.
       const streams = ["", ""];
@@ -586,16 +656,25 @@ function shellTool(spec: { name: string; description: string; argv: (c: string) 
       const reading = Promise.all(readers.map(async (reader, idx) => {
         const decoder = new TextDecoder();
         for (let r = await reader.read(); !r.done; r = await reader.read()) {
+          outputBuffer.append(r.value);
           if (streams[idx]!.length > MAX_OUTPUT) continue;
           const need = (MAX_OUTPUT + 1 - streams[idx]!.length) * 4;
           streams[idx] += decoder.decode(r.value.length > need ? r.value.subarray(0, need) : r.value, { stream: true });
         }
       }));
-      const code = await proc.exited;
-      clearTimeout(timer);
-      finish(proc.pid, argv);
-      await Promise.race([reading, Bun.sleep(200)]);
-      await Promise.all(readers.map((r) => r.cancel()));
+      try {
+        code = await proc.exited;
+      } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
+        finish(proc.pid, argv);
+        await Promise.race([reading, Bun.sleep(200)]);
+        await Promise.all(readers.map((r) => r.cancel().catch(() => {})));
+        if (requestId) {
+          const status: ShellTaskStatus = aborted ? "stopped" : timedOut || code !== 0 ? "failed" : "completed";
+          shellTasks?.finish(requestId, status, Date.now() - startedAt);
+        }
+      }
       const pwd = Bun.file(pwdFile), newCwd = (await pwd.text().catch(() => "")).trim();
       if (newCwd) ws.cwd = newCwd;
       await pwd.delete().catch(() => {});
@@ -632,10 +711,10 @@ export const powershell = shellTool({
 });
 
 /** Local file and shell tools exposed to the remote claude over the SDK's MCP control channel. */
-export function localTools(root: string, stash?: ToolStash) {
+export function localTools(root: string, stash?: ToolStash, shellTasks?: ShellTaskBridge) {
   const ws = workspace(root);
   return createSdkMcpServer({
     name: "cc", version: "1.0.0", alwaysLoad: true, timeout: 660_000,
-    tools: [read, write, edit, WINDOWS ? powershell : bash, glob, grep, notebookEdit].map((t) => t(ws, stash)),
+    tools: [read, write, edit, WINDOWS ? powershell : bash, glob, grep, notebookEdit].map((t) => t(ws, stash, shellTasks)),
   });
 }

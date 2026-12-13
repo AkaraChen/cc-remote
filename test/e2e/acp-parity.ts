@@ -75,6 +75,7 @@ type TrajectorySpec = {
   name: string;
   protocolVersion?: 1 | 2;
   chunkDelayMs?: number;
+  streaming?: boolean;
   permissionMode: "bypassPermissions" | "default";
   clientCapabilities: Record<string, unknown>;
   setupFiles: (ws: string, ext: string) => void;
@@ -325,7 +326,7 @@ exec ${JSON.stringify(FAKESSH)} "$@"
       return;
     }
     if (m.method === "session/request_permission") {
-      rawEvents.push({ type: "permission", params: m.params });
+      rawEvents.push({ type: "permission", params: m.params, ts: Date.now() });
       const chosen = spec.onPermission?.(m.params) ?? m.params.options?.[0]?.optionId;
       send({ id: m.id, result: { outcome: { outcome: "selected", optionId: chosen } } });
       return;
@@ -342,7 +343,7 @@ exec ${JSON.stringify(FAKESSH)} "$@"
         u?.sessionUpdate === "terminal_update" ||
         u?.sessionUpdate === "terminal_output_chunk"
       ) {
-        rawEvents.push({ type: "update", sessionId: m.params.sessionId, update: u });
+        rawEvents.push({ type: "update", sessionId: m.params.sessionId, update: u, ts: Date.now() });
         spec.onTrackUpdate?.({
           track,
           update: u,
@@ -608,7 +609,9 @@ function normalizeEvents(rawEvents: any[], ws: string, ext: string) {
   return out;
 }
 
+const NO_TERMINAL_CAPS = {};
 const STANDARD_CAPS = { terminal: true, _meta: { terminal_output: true } };
+const TERMINAL_DELTA_CAPS = { terminal: true, _meta: { terminal_output: true, terminal_output_delta: true } };
 const AIR_CAPS = {
   terminal: true,
   _meta: {
@@ -616,6 +619,62 @@ const AIR_CAPS = {
     jetbrains: { air: { version: 1, capabilities: ["diffPatch", "rawInputRendering"] } },
   },
 };
+
+function collapseStreaming(normEvents: any[]) {
+  const isV1PureTerminalOutput = (u: any) =>
+    u?.sessionUpdate === "tool_call_update" &&
+    !u.status &&
+    !u.content &&
+    !u.rawInput &&
+    !u._meta?.terminal_exit &&
+    !u._meta?.claudeCode &&
+    (u._meta?.terminal_output !== undefined || u._meta?.terminal_output_delta !== undefined);
+
+  const v1Outputs = new Map<string, string>();
+  const v1LastIdx = new Map<string, number>();
+  const v2ReplacedTerminals = new Set<string>();
+  normEvents.forEach((ev, idx) => {
+    if (ev.type !== "update") return;
+    const u = ev.update;
+    if (isV1PureTerminalOutput(u)) {
+      const tcId = String(u.toolCallId);
+      if (u._meta?.terminal_output) {
+        v1Outputs.set(tcId, String(u._meta.terminal_output.data ?? ""));
+      } else if (u._meta?.terminal_output_delta) {
+        v1Outputs.set(tcId, (v1Outputs.get(tcId) ?? "") + String(u._meta.terminal_output_delta.data ?? ""));
+      }
+      v1LastIdx.set(tcId, idx);
+    }
+    if (u?.sessionUpdate === "terminal_update" && u.output?.data !== undefined) {
+      v2ReplacedTerminals.add(String(u.terminalId));
+    }
+  });
+
+  const collapsed: any[] = [];
+  normEvents.forEach((ev, idx) => {
+    if (ev.type !== "update") { collapsed.push(ev); return; }
+    const u = ev.update;
+    if (isV1PureTerminalOutput(u)) {
+      const tcId = String(u.toolCallId);
+      if (v1LastIdx.get(tcId) === idx) {
+        collapsed.push({
+          type: "update",
+          update: {
+            _meta: { terminal_output: { data: v1Outputs.get(tcId) ?? "", terminal_id: tcId } },
+            sessionUpdate: "tool_call_update",
+            toolCallId: tcId,
+          },
+        });
+      }
+      return;
+    }
+    if (u?.sessionUpdate === "terminal_output_chunk" && v2ReplacedTerminals.has(String(u.terminalId))) {
+      return;
+    }
+    collapsed.push(ev);
+  });
+  return collapsed;
+}
 
 const sampleNb = {
   nbformat: 4,
@@ -941,6 +1000,187 @@ const trajectories: TrajectorySpec[] = [
       assert(exits.includes(1) && exits.includes(0), `${track}: expected v2 terminal_update exit codes 1 and 0, got ${JSON.stringify(exits)}`);
     },
   },
+  {
+    name: "6. Segmented Bash live streaming (terminal_output_delta)",
+    streaming: true,
+    permissionMode: "bypassPermissions",
+    clientCapabilities: TERMINAL_DELTA_CAPS,
+    setupFiles: () => {},
+    prompt: "Run a segmented streaming command and a failing command with stderr.",
+    steps: [
+      {
+        id: "t6-s1",
+        calls: [
+          {
+            name: "Bash",
+            input: () => ({
+              command: "printf 'seg-1\\n'; sleep 1.2; printf 'seg-2\\n'; sleep 1.2; printf 'seg-3\\n'; sleep 1.2; printf 'seg-4\\n'; sleep 1.2; printf 'seg-5\\n'",
+              description: "Run segmented command",
+            }),
+          },
+        ],
+      },
+      {
+        id: "t6-s2",
+        hasToolResult: true,
+        calls: [
+          {
+            name: "Bash",
+            input: () => ({
+              command: "printf 'out-1\\n'; sleep 1.2; printf 'out-2\\n'; printf 'err-1\\n' >&2; exit 2",
+              description: "Run failing stderr command",
+            }),
+          },
+        ],
+      },
+      { id: "t6-s3", hasToolResult: true, text: "Trajectory 6 complete." },
+    ],
+    assertTrack: ({ track, rawEvents }) => {
+      const updates = rawEvents.filter((e) => e.type === "update");
+      const calls = updates.filter((e) => e.update.sessionUpdate === "tool_call");
+      assert(calls.length === 2, `${track}: expected 2 Bash tool_calls, got ${calls.length}`);
+
+      const tc1 = calls[0]!.update.toolCallId as string;
+      const exitIdx1 = updates.findIndex((e) => e.update.toolCallId === tc1 && e.update._meta?.terminal_exit);
+      assert(exitIdx1 > 0, `${track}: missing terminal_exit for step 1`);
+      const exit1 = updates[exitIdx1]!;
+      const preDeltas1 = updates
+        .slice(0, exitIdx1)
+        .filter((e) => e.update.toolCallId === tc1 && e.update._meta?.terminal_output_delta?.data);
+      const minDeltas1 = track === "remote" ? 2 : 1;
+      const minGapMs1 = track === "remote" ? 2000 : 400;
+      assert(
+        preDeltas1.length >= minDeltas1,
+        `${track}: expected >=${minDeltas1} terminal_output_delta frames before terminal_exit, got ${preDeltas1.length}`,
+      );
+      const gap1 = exit1.ts - preDeltas1[0]!.ts;
+      assert(gap1 >= minGapMs1, `${track}: expected first delta >=${minGapMs1}ms before exit, got ${gap1}ms`);
+      const firstText1 = String(preDeltas1[0]!.update._meta.terminal_output_delta.data);
+      assert(
+        firstText1.includes("seg-1") && !firstText1.includes("seg-5"),
+        `${track}: first delta must reflect early real output without seg-5, got ${JSON.stringify(firstText1)}`,
+      );
+      const snap1 = updates.findLast((e) => e.update.toolCallId === tc1 && e.update._meta?.terminal_output);
+      assert(
+        snap1?.update._meta.terminal_output.data === "seg-1\nseg-2\nseg-3\nseg-4\nseg-5",
+        `${track}: unexpected final snapshot ${JSON.stringify(snap1?.update._meta?.terminal_output)}`,
+      );
+      assert(exit1.update._meta.terminal_exit.exit_code === 0, `${track}: expected exit_code 0`);
+
+      const tc2 = calls[1]!.update.toolCallId as string;
+      const exitIdx2 = updates.findIndex((e) => e.update.toolCallId === tc2 && e.update._meta?.terminal_exit);
+      assert(exitIdx2 > 0, `${track}: missing terminal_exit for step 2`);
+      const exit2 = updates[exitIdx2]!;
+      const preDeltas2 = updates
+        .slice(0, exitIdx2)
+        .filter((e) => e.update.toolCallId === tc2 && e.update._meta?.terminal_output_delta?.data);
+      if (track === "remote") {
+        assert(preDeltas2.length >= 1, `remote: expected >=1 delta before exit on 1.2s failing command, got ${preDeltas2.length}`);
+        assert(exit2.ts - preDeltas2[0]!.ts >= 400, `remote: expected >=400ms before exit on step 2, got ${exit2.ts - preDeltas2[0]!.ts}ms`);
+        const firstText2 = String(preDeltas2[0]!.update._meta.terminal_output_delta.data);
+        assert(firstText2.includes("out-1") && !firstText2.includes("out-2"), `remote: unexpected step 2 early delta ${JSON.stringify(firstText2)}`);
+      }
+      assert(exit2.update.status === "failed", `${track}: expected step 2 status failed, got ${exit2.update.status}`);
+      assert(exit2.update._meta.terminal_exit.exit_code === 2, `${track}: expected step 2 exit_code 2`);
+      const finalOut2 = updates
+        .filter((e) => e.update.toolCallId === tc2)
+        .map((e) => e.update._meta?.terminal_output?.data ?? e.update._meta?.terminal_output_delta?.data)
+        .filter(Boolean)
+        .at(-1);
+      assert(
+        typeof finalOut2 === "string" &&
+          finalOut2.includes("Exit code 2") &&
+          finalOut2.includes("out-1") &&
+          finalOut2.includes("err-1") &&
+          finalOut2.includes("out-2"),
+        `${track}: unexpected step 2 final output ${JSON.stringify(finalOut2)}`,
+      );
+      console.log(`  [${track}] v1 delta: step1 preExitDeltas=${preDeltas1.length} (first->exit=${gap1}ms), step2 preExitDeltas=${preDeltas2.length}`);
+    },
+  },
+  {
+    name: "7. Terminal disabled (fenced console output, no terminal frames)",
+    permissionMode: "bypassPermissions",
+    clientCapabilities: NO_TERMINAL_CAPS,
+    setupFiles: () => {},
+    prompt: "Run passing and failing commands without terminal capability.",
+    steps: [
+      {
+        id: "t7-s1",
+        calls: [{ name: "Bash", input: () => ({ command: "printf 'plain-1\\n'; sleep 1.2; printf 'plain-2\\n'", description: "Passing non-terminal" }) }],
+      },
+      {
+        id: "t7-s2",
+        hasToolResult: true,
+        calls: [{ name: "Bash", input: () => ({ command: "printf 'err-plain\\n' >&2; exit 3", description: "Failing non-terminal" }) }],
+      },
+      { id: "t7-s3", hasToolResult: true, text: "Trajectory 7 complete." },
+    ],
+    assertTrack: ({ track, rawEvents }) => {
+      const serialized = JSON.stringify(rawEvents);
+      for (const key of ["terminal_info", "terminal_output", "terminal_output_delta", "terminal_exit"]) {
+        assert(!serialized.includes(key), `${track}: unexpected ${key} when terminal capability is disabled`);
+      }
+      const updates = rawEvents.filter((e) => e.type === "update").map((e) => e.update);
+      assert(
+        updates.some((u) => u.status === "completed" && u.content?.[0]?.content?.text === "```console\nplain-1\nplain-2\n```"),
+        `${track}: expected fenced console output for completed non-terminal Bash`,
+      );
+      assert(
+        updates.some((u) => u.status === "failed" && String(u.content?.[0]?.content?.text ?? "").includes("Exit code 3\nerr-plain")),
+        `${track}: expected Exit code 3 error text for failed non-terminal Bash`,
+      );
+    },
+  },
+  {
+    name: "8. ACP v2 segmented Bash live streaming",
+    protocolVersion: 2,
+    streaming: true,
+    permissionMode: "bypassPermissions",
+    clientCapabilities: {},
+    setupFiles: () => {},
+    prompt: "Run segmented command in ACP v2.",
+    steps: [
+      {
+        id: "t8-s1",
+        calls: [
+          {
+            name: "Bash",
+            input: () => ({
+              command: "printf 'v2-1\\n'; sleep 1.2; printf 'v2-2\\n'; sleep 1.2; printf 'v2-3\\n'; sleep 1.2; printf 'v2-4\\n'; sleep 1.2; printf 'v2-5\\n'",
+              description: "Run v2 segmented command",
+            }),
+          },
+        ],
+      },
+      { id: "t8-s2", hasToolResult: true, text: "Trajectory 8 complete." },
+    ],
+    assertTrack: ({ track, rawEvents }) => {
+      const updates = rawEvents.filter((e) => e.type === "update");
+      const exitIdx = updates.findIndex((e) => e.update.sessionUpdate === "terminal_update" && e.update.exitStatus);
+      assert(exitIdx > 0, `${track}: missing v2 terminal_update with exitStatus`);
+      const exitEv = updates[exitIdx]!;
+      const tid = exitEv.update.terminalId as string;
+      const chunks = updates
+        .slice(0, exitIdx)
+        .filter((e) => e.update.sessionUpdate === "terminal_output_chunk" && e.update.terminalId === tid);
+      const minChunks = track === "remote" ? 2 : 1;
+      const minGapMs = track === "remote" ? 2000 : 400;
+      assert(chunks.length >= minChunks, `${track}: expected >=${minChunks} v2 terminal_output_chunk frames, got ${chunks.length}`);
+      const gap = exitEv.ts - chunks[0]!.ts;
+      assert(gap >= minGapMs, `${track}: expected first v2 chunk >=${minGapMs}ms before exit, got ${gap}ms`);
+      const firstChunkText = Buffer.from(chunks[0]!.update.data, "base64").toString("utf8");
+      assert(
+        firstChunkText.includes("v2-1") && !firstChunkText.includes("v2-5"),
+        `${track}: first v2 chunk must contain v2-1 without v2-5, got ${JSON.stringify(firstChunkText)}`,
+      );
+      assert(exitEv.update.exitStatus.exitCode === 0, `${track}: expected v2 exitCode 0`);
+      const snapEv = updates.findLast((e) => e.update.sessionUpdate === "terminal_update" && e.update.terminalId === tid && e.update.output?.data);
+      const fullText = Buffer.from(snapEv?.update.output?.data ?? "", "base64").toString("utf8");
+      assert(fullText === "v2-1\r\nv2-2\r\nv2-3\r\nv2-4\r\nv2-5", `${track}: unexpected v2 final terminal output ${JSON.stringify(fullText)}`);
+      console.log(`  [${track}] v2 chunk: preExitChunks=${chunks.length} (first->exit=${gap}ms)`);
+    },
+  },
 ];
 
 async function runDifferential(spec: TrajectorySpec, caps = spec.clientCapabilities, variantTag = "std") {
@@ -948,8 +1188,12 @@ async function runDifferential(spec: TrajectorySpec, caps = spec.clientCapabilit
   const t0 = Date.now();
   const native = await runTrack(variant, "native", variantTag);
   const remote = await runTrack(variant, "remote", variantTag);
-  const normNative = normalizeEvents(native.rawEvents, native.ws, native.ext);
-  const normRemote = normalizeEvents(remote.rawEvents, remote.ws, remote.ext);
+  let normNative = normalizeEvents(native.rawEvents, native.ws, native.ext);
+  let normRemote = normalizeEvents(remote.rawEvents, remote.ws, remote.ext);
+  if (spec.streaming) {
+    normNative = collapseStreaming(normNative);
+    normRemote = collapseStreaming(normRemote);
+  }
 
   // Compare:
   // 1) Ordered sequence of tool_call creations, permissions, and agent_text chunks
@@ -992,6 +1236,9 @@ try {
   await runDifferential(trajectories[2]!, AIR_CAPS, "air");
   await runDifferential(trajectories[3]!);
   await runDifferential(trajectories[4]!, {}, "v2");
+  await runDifferential(trajectories[5]!, TERMINAL_DELTA_CAPS, "delta");
+  await runDifferential(trajectories[6]!, NO_TERMINAL_CAPS, "no-term");
+  await runDifferential(trajectories[7]!, {}, "v2-stream");
 
   // Verify zero surviving daemon, agent, or ssh child processes and zero /proc references to runRoot.
   await Bun.sleep(100);
