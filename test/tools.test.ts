@@ -345,6 +345,7 @@ describe("structured ToolStash outputs", () => {
     expect(rep.structured).toMatchObject({
       new_source: "3 + 3",
       old_source: "1 + 1",
+      old_cell_type: "code",
       cell_id: "calc",
       cell_type: "code",
       language: "python",
@@ -353,12 +354,14 @@ describe("structured ToolStash outputs", () => {
     });
     const ins = await invoke("NotebookEdit", sNb, { notebook_path: nbPath, cell_id: "intro", new_source: "z = 9", cell_type: "code", edit_mode: "insert" });
     expect(ins.structured!.old_source).toBeUndefined();
+    expect(ins.structured!.old_cell_type).toBeUndefined();
     expect(ins.structured!.edit_mode).toBe("insert");
     expect(typeof ins.structured!.cell_id).toBe("string");
 
     const del = await invoke("NotebookEdit", sNb, { notebook_path: nbPath, cell_id: "intro", new_source: "", edit_mode: "delete" });
     expect(del.structured).toMatchObject({
       old_source: "# Title\n",
+      old_cell_type: "markdown",
       cell_id: "intro",
       cell_type: "markdown",
       edit_mode: "delete",

@@ -477,12 +477,14 @@ export const notebookEdit = defineTool(
     const language = nb.metadata?.language_info?.name ?? "python";
     const src = new_source.split(/(?<=\n)/);
     let oldSource: string | undefined;
+    let oldCellType: "code" | "markdown" | "raw" | undefined;
     let resolvedType: "code" | "markdown";
     let resolvedId: string | undefined;
 
     if (edit_mode === "delete") {
       const cell = nb.cells[index]!;
       oldSource = textOf(cell.source);
+      oldCellType = cell.cell_type;
       resolvedType = cell.cell_type === "markdown" ? "markdown" : "code";
       resolvedId = cell_id;
       nb.cells.splice(index, 1);
@@ -498,6 +500,7 @@ export const notebookEdit = defineTool(
     } else {
       const cell = nb.cells[index]!;
       oldSource = textOf(cell.source);
+      oldCellType = cell.cell_type;
       if (cell_type) cell.cell_type = cell_type;
       const isCode = cell.cell_type === "code";
       cell.source = src;
@@ -514,6 +517,7 @@ export const notebookEdit = defineTool(
       output: {
         new_source,
         ...(oldSource !== undefined ? { old_source: oldSource } : {}),
+        ...(oldCellType !== undefined ? { old_cell_type: oldCellType } : {}),
         cell_id: resolvedId,
         cell_type: resolvedType,
         language,

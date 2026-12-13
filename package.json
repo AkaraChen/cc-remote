@@ -20,8 +20,8 @@
     "build:windows-arm64": "bun build src/main.ts --compile --splitting --minify --target=bun-windows-arm64 --outfile dist/cc-remote-windows-arm64"
   },
   "dependencies": {
-    "@agentclientprotocol/claude-agent-acp": "0.99.1",
-    "@anthropic-ai/claude-agent-sdk": "0.3.312",
+    "@agentclientprotocol/claude-agent-acp": "0.117.1",
+    "@anthropic-ai/claude-agent-sdk": "0.3.341",
     "@modelcontextprotocol/sdk": "1.32.2",
     "diff": "9.0.0",
     "image-size": "2.3.0",
@@ -36,6 +36,6 @@
     "typescript": "^7.0.2"
   },
   "patchedDependencies": {
-    "@agentclientprotocol/claude-agent-acp@0.99.1": "patches/@agentclientprotocol%2Fclaude-agent-acp@0.99.1.patch"
+    "@agentclientprotocol/claude-agent-acp@0.117.1": "patches/@agentclientprotocol%2Fclaude-agent-acp@0.117.1.patch"
   }
 }

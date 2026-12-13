@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import type { PermissionMode } from "@anthropic-ai/claude-agent-sdk";
-import { SessionModeManager } from "@agentclientprotocol/claude-agent-acp/dist/session-mode.js";
+import { SessionModeManager, startModeUnderPolicy } from "@agentclientprotocol/claude-agent-acp";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -354,16 +354,37 @@ describe("remote(host)", () => {
 });
 
 describe("patched claude-agent-acp", () => {
-  test("passes effectiveOptions to query() and sessionModes.initialize()", () => {
-    const acpAgentPath = join(import.meta.dir, "../node_modules/@agentclientprotocol/claude-agent-acp/dist/acp-agent.js");
-    const src = readFileSync(acpAgentPath, "utf8");
-    expect(src).toContain("const effectiveOptions = queryOptionsTransform ? await queryOptionsTransform(options) : options;");
-    expect(src).toContain("options: effectiveOptions,");
-    expect(src).toContain("requestedMode: effectiveOptions.permissionMode ?? initialPermissionMode,");
-    expect(src).toContain("allowBypass: allowBypass && effectiveOptions.allowDangerouslySkipPermissions !== false,");
+  test("intercepts v1, v2, and known-models query() calls before writer tracking and forwards effective mode/bypass", () => {
+    const pkgRoot = join(import.meta.dir, "../node_modules/@agentclientprotocol/claude-agent-acp");
+    const cliSrc = readFileSync(join(pkgRoot, "dist/claude-cli.js"), "utf8");
+    expect(cliSrc).toContain("export function setQueryOptionsTransform(transform)");
+    expect(cliSrc).toContain("export async function transformQueryOptions(options)");
+
+    const v1Src = readFileSync(join(pkgRoot, "dist/v1/acp-agent.js"), "utf8");
+    const v1TransformIdx = v1Src.indexOf("const effectiveOptions = await transformQueryOptions(options);");
+    const v1TrackIdx = v1Src.indexOf("this.sessionWriters.trackProcesses(effectiveOptions)");
+    expect(v1TransformIdx).toBeGreaterThan(-1);
+    expect(v1TrackIdx).toBeGreaterThan(v1TransformIdx);
+    expect(v1Src).toContain("options: effectiveOptions,");
+    expect(v1Src).toContain("const effectiveMode = effectiveOptions.permissionMode ?? initialPermissionMode;");
+    expect(v1Src).toContain("const effectiveAllowBypass = allowBypass && effectiveOptions.allowDangerouslySkipPermissions !== false;");
+    expect(v1Src).toContain("allowBypass: effectiveAllowBypass,");
+    expect(v1Src).toContain("mode: effectiveMode,");
+    expect(v1Src).toContain("startedIn: effectiveMode,");
+
+    const v2Src = readFileSync(join(pkgRoot, "dist/v2/agent.js"), "utf8");
+    expect(v2Src).toContain("const effectiveOptions = await transformQueryOptions(options);");
+    expect(v2Src).toContain("q = query({ prompt: input, options: effectiveOptions });");
+    expect(v2Src).toContain("const effectiveMode = effectiveOptions.permissionMode ?? mode;");
+    expect(v2Src).toContain("const effectiveAllowBypass = allowBypass && effectiveOptions.allowDangerouslySkipPermissions !== false;");
+    expect(v2Src).toContain("startModeUnderPolicy({ allowBypass: effectiveAllowBypass, allowAuto, mode: effectiveMode, builtInDefault }");
+    expect(v2Src).toContain("SessionConfig.start(sessionId, q, { ...startMode, startedIn: effectiveMode }");
+
+    const modelsSrc = readFileSync(join(pkgRoot, "dist/known-models.js"), "utf8");
+    expect(modelsSrc).toContain("const probeOptions = await transformQueryOptions({");
   });
 
-  test("SessionModeManager omits bypassPermissions when allowBypass is false", async () => {
+  test("SessionModeManager and startModeUnderPolicy keep bypassPermissions disabled when allowBypass is false", async () => {
     const manager = new SessionModeManager({
       getSession: () => undefined,
       sessionEndedMessage: "ended",
@@ -376,6 +397,7 @@ describe("patched claude-agent-acp", () => {
     const query = {
       setPermissionMode: async (mode: PermissionMode) => {
         syncedModes.push(mode);
+        return { mode };
       },
     };
 
@@ -384,6 +406,7 @@ describe("patched claude-agent-acp", () => {
       requestedMode: "default",
       currentModelId: "claude-sonnet-4-5",
       allowBypass: false,
+      allowAuto: true,
     });
     expect(disabledDefault.modes.currentModeId).toBe("default");
     expect(disabledDefault.modes.availableModes.map((m) => m.id)).toEqual(["default", "acceptEdits", "plan", "auto"]);
@@ -394,6 +417,7 @@ describe("patched claude-agent-acp", () => {
       requestedMode: "bypassPermissions",
       currentModelId: "claude-sonnet-4-5",
       allowBypass: false,
+      allowAuto: true,
     });
     expect(disabledBypass.modes.currentModeId).toBe("default");
     expect(disabledBypass.modes.availableModes.map((m) => m.id)).not.toContain("bypassPermissions");
@@ -404,8 +428,25 @@ describe("patched claude-agent-acp", () => {
       requestedMode: "default",
       currentModelId: "claude-sonnet-4-5",
       allowBypass: true,
+      allowAuto: true,
     });
     expect(enabled.modes.availableModes.map((m) => m.id)).toContain("bypassPermissions");
+
+    const unchangedPolicy = startModeUnderPolicy(
+      { allowBypass: false, allowAuto: true, mode: "default", builtInDefault: false },
+      { explicit: "bypassPermissions" },
+      { atStart: {}, withPolicy: {} },
+      { error: () => {} },
+    );
+    expect(unchangedPolicy).toEqual({ allowBypass: false, allowAuto: true, mode: "default", builtInDefault: false });
+
+    const updatedPolicy = startModeUnderPolicy(
+      { allowBypass: false, allowAuto: true, mode: "default", builtInDefault: false },
+      { explicit: "bypassPermissions" },
+      { atStart: {}, withPolicy: { permissions: { defaultMode: "acceptEdits" }, disableAutoMode: "disable" } },
+      { error: () => {} },
+    );
+    expect(updatedPolicy).toEqual({ allowBypass: false, allowAuto: false, mode: "default", builtInDefault: false });
   });
 });
 
