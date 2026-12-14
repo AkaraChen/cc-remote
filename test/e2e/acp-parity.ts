@@ -76,13 +76,14 @@ type TrajectorySpec = {
   protocolVersion?: 1 | 2;
   chunkDelayMs?: number;
   permissionMode: "bypassPermissions" | "default";
+  extraTools?: string[];
   clientCapabilities: Record<string, unknown>;
   setupFiles: (ws: string, ext: string) => void;
   prompt: string;
   steps: StepSpec[];
   onPermission?: (req: any) => string;
   onTrackUpdate?: (ctx: { track: "native" | "remote"; update: any; sshPidLog?: string; triggerKillOnce: (fn: () => void) => void }) => void;
-  assertTrack?: (ctx: { track: "native" | "remote"; rawEvents: any[]; sshPidLog?: string }) => void;
+  assertTrack?: (ctx: { track: "native" | "remote"; rawEvents: any[]; sshPidLog?: string; ws: string }) => void;
 };
 
 const LOCAL_TOOLS = new Set(["Read", "Write", "Edit", "Bash", "PowerShell", "Glob", "Grep", "NotebookEdit"]);
@@ -382,7 +383,7 @@ exec ${JSON.stringify(FAKESSH)} "$@"
         claudeCode: {
           options: {
             permissionMode: spec.permissionMode,
-            tools: ["Read", "Write", "Edit", "Bash", "Glob", "Grep", "NotebookEdit"],
+            tools: ["Read", "Write", "Edit", "Bash", "Glob", "Grep", "NotebookEdit", ...(spec.extraTools ?? [])],
           },
         },
       },
@@ -421,7 +422,7 @@ exec ${JSON.stringify(FAKESSH)} "$@"
     }
 
     // Check internal cc server hidden via authenticate/mcp_status? We also verify no cc/mcp leak in rawEvents.
-    spec.assertTrack?.({ track, rawEvents, sshPidLog });
+    spec.assertTrack?.({ track, rawEvents, sshPidLog, ws });
 
     if (track === "remote") {
       const rawJson = JSON.stringify(rawEvents);
@@ -470,7 +471,11 @@ function normalizeEvents(rawEvents: any[], ws: string, ext: string) {
       .replaceAll(`from ${extBase}/`, "from <EXT_BASE>/")
       .replace(/\bcell [0-9a-f]{8}\b/g, "cell <CELL_ID>")
       .replace(/<cell id="[0-9a-f]{8}">/g, '<cell id="<CELL_ID>">')
-      .replace(/<\/cell id="[0-9a-f]{8}">/g, '</cell id="<CELL_ID>">');
+      .replace(/<\/cell id="[0-9a-f]{8}">/g, '</cell id="<CELL_ID>">')
+      .replace(/\bagentId: [0-9a-z-]+\b/g, "agentId: <AGENT_ID>")
+      .replace(/\bto: '[0-9a-z-]+'/g, "to: '<AGENT_ID>'")
+      .replace(/\bsubagent_tokens: \d+/g, "subagent_tokens: <TOKENS>")
+      .replace(/\bduration_ms: \d+/g, "duration_ms: <MS>");
 
   /** Optional internal CLI telemetry/accounting keys on PostToolUse `toolResponse` that do not affect ACP rendering. */
   const CLI_TELEMETRY_RESPONSE_KEYS = new Set([
@@ -482,6 +487,7 @@ function normalizeEvents(rawEvents: any[], ws: string, ext: string) {
     "totalLines",
     "old_cell_type",
     "contentNotInModelContext",
+    "harnessSectionHash",
   ]);
 
   const normToolResponse = (tr: any, toolName?: string): any => {
@@ -492,7 +498,10 @@ function normalizeEvents(rawEvents: any[], ws: string, ext: string) {
       if (CLI_TELEMETRY_RESPONSE_KEYS.has(k)) continue;
       if (k === "error" && v === "") continue;
       if (k === "userModified" && tr.type !== undefined) continue;
-      if (k === "durationMs") { out[k] = "<MS>"; continue; }
+      if (k === "durationMs" || k === "totalDurationMs") { out[k] = "<MS>"; continue; }
+      if (k === "totalTokens") { out[k] = "<TOKENS>"; continue; }
+      if (k === "agentId" && typeof v === "string") { out[k] = "<AGENT_ID>"; continue; }
+      if (toolName === "Agent" && k === "usage" && v && typeof v === "object") { out[k] = "<USAGE>"; continue; }
       if (k === "cell_id" && typeof v === "string" && /^[0-9a-f]{8}$/.test(v)) { out[k] = "<CELL_ID>"; continue; }
       if ((k === "original_file" || k === "updated_file") && typeof v === "string") {
         // Normalize notebook JSON whitespace, equivalent string/string[] cell source, & generated 8-hex cell id
@@ -530,7 +539,7 @@ function normalizeEvents(rawEvents: any[], ws: string, ext: string) {
       const o: Record<string, any> = {};
       for (const k of keys) {
         const val = v[k];
-        if (k === "toolCallId" || k === "terminalId" || k === "terminal_id") { o[k] = mapTc(val); continue; }
+        if (k === "toolCallId" || k === "parentToolUseId" || k === "terminalId" || k === "terminal_id") { o[k] = mapTc(val); continue; }
         if (k === "sessionId") { o[k] = "<SESSION>"; continue; }
         if (k === "cell_id" && typeof val === "string" && /^[0-9a-f]{8}$/.test(val)) { o[k] = "<CELL_ID>"; continue; }
         if (k === "toolResponse") { o[k] = normToolResponse(val, v.toolName ?? toolName); continue; }
@@ -941,6 +950,135 @@ const trajectories: TrajectorySpec[] = [
       assert(exits.includes(1) && exits.includes(0), `${track}: expected v2 terminal_update exit codes 1 and 0, got ${JSON.stringify(exits)}`);
     },
   },
+  {
+    name: "6. Subagent Agent toolStats + zero MCP leak",
+    permissionMode: "default",
+    extraTools: ["Agent"],
+    clientCapabilities: STANDARD_CAPS,
+    setupFiles: (ws) => {
+      mkdirSync(join(ws, "src"), { recursive: true });
+      writeFileSync(join(ws, "src/sub.ts"), "export const state = 'BEFORE';\n");
+      writeFileSync(join(ws, "src/extra.ts"), "export const extra = 1;\n");
+    },
+    prompt: "Delegate file inspection, edits, and tests to a subagent.",
+    steps: [
+      {
+        id: "t6-main-1",
+        calls: [
+          {
+            name: "Agent",
+            input: () => ({
+              description: "Inspect and update files",
+              prompt: "Search, read, edit, write, and test files in src.",
+              subagent_type: "general-purpose",
+              run_in_background: false,
+            }),
+          },
+        ],
+      },
+      {
+        id: "t6-sub-1",
+        calls: [
+          { name: "Grep", input: ({ ws }) => ({ pattern: "BEFORE", path: join(ws, "src"), output_mode: "content" }) },
+          { name: "Read", input: ({ ws }) => ({ file_path: join(ws, "src/sub.ts") }) },
+          { name: "Read", input: ({ ws }) => ({ file_path: join(ws, "src/extra.ts") }) },
+        ],
+      },
+      {
+        id: "t6-sub-2",
+        hasToolResult: true,
+        calls: [
+          {
+            name: "Edit",
+            input: ({ ws }) => ({
+              file_path: join(ws, "src/sub.ts"),
+              old_string: "export const state = 'BEFORE';",
+              new_string: "export const state = 'AFTER';\nexport const count = 2;",
+            }),
+          },
+        ],
+      },
+      {
+        id: "t6-sub-3",
+        hasToolResult: true,
+        calls: [
+          {
+            name: "Write",
+            input: ({ ws }) => ({
+              file_path: join(ws, "src/generated.ts"),
+              content: "export const generated = true;\nexport const lines = 2;\n",
+            }),
+          },
+        ],
+      },
+      {
+        id: "t6-sub-4",
+        hasToolResult: true,
+        calls: [
+          {
+            name: "Bash",
+            input: () => ({ command: "npm test sub", description: "Run subagent test" }),
+          },
+        ],
+      },
+      {
+        id: "t6-sub-5",
+        hasToolResult: true,
+        text: "Subagent finished updating files.",
+      },
+      {
+        id: "t6-main-2",
+        hasToolResult: true,
+        text: "Trajectory 6 complete.",
+      },
+    ],
+    onPermission: (params) =>
+      params.options.find((o: any) => o.optionId === "allow-once")?.optionId ?? params.options[0].optionId,
+    assertTrack: ({ track, rawEvents, ws }) => {
+      const updates = rawEvents.filter((e) => e.type === "update").map((e) => e.update);
+      const perms = rawEvents.filter((e) => e.type === "permission").map((e) => e.params);
+      assert(perms.length === 3, `${track}: expected 3 permission prompts (Edit, Write, Bash), got ${perms.length}`);
+      assert(readFileSync(join(ws, "src/sub.ts"), "utf8").includes("export const state = 'AFTER';"), `${track}: src/sub.ts not updated`);
+      assert(readFileSync(join(ws, "src/generated.ts"), "utf8").includes("export const generated = true;"), `${track}: src/generated.ts not created`);
+      const serialized = JSON.stringify(rawEvents);
+      const leaks = ["mcp__cc__", "mcpServer", "is_mcp_tool_call", '"mcp":{'].filter((needle) => serialized.includes(needle));
+      const agentHook = updates.find(
+        (u) => u._meta?.claudeCode?.toolName === "Agent" && u._meta?.claudeCode?.toolResponse?.toolStats !== undefined,
+      );
+      if (leaks.length > 0) {
+        const idx = serialized.indexOf(leaks[0]!);
+        const snippet = serialized.slice(Math.max(0, idx - 80), Math.min(serialized.length, idx + 160));
+        assert(
+          false,
+          `${track}: unexpected MCP leakage (${leaks.join(", ")}) in ACP events near: ${snippet}; toolStats=${JSON.stringify(agentHook?._meta?.claudeCode?.toolResponse?.toolStats)}`,
+        );
+      }
+      if (agentHook) {
+        const resp = agentHook._meta.claudeCode.toolResponse;
+        const expectedStats = {
+          readCount: 2,
+          searchCount: 1,
+          bashCount: 1,
+          editFileCount: 2,
+          linesAdded: 5,
+          linesRemoved: 1,
+          otherToolCount: 0,
+        };
+        assert(
+          JSON.stringify(resp.toolStats) === JSON.stringify(expectedStats),
+          `${track}: unexpected Agent toolStats: ${JSON.stringify(resp.toolStats)}`,
+        );
+        assert(
+          JSON.stringify(resp.toolsUsed) === JSON.stringify(["Bash", "Edit", "Grep", "Read", "Write"]),
+          `${track}: unexpected Agent toolsUsed: ${JSON.stringify(resp.toolsUsed)}`,
+        );
+        assert(
+          resp.toolsUsedLine === "<tools-used-before-summary>Bash, Edit, Grep, Read, Write</tools-used-before-summary>",
+          `${track}: unexpected Agent toolsUsedLine: ${JSON.stringify(resp.toolsUsedLine)}`,
+        );
+      }
+    },
+  },
 ];
 
 async function runDifferential(spec: TrajectorySpec, caps = spec.clientCapabilities, variantTag = "std") {
@@ -992,6 +1130,8 @@ try {
   await runDifferential(trajectories[2]!, AIR_CAPS, "air");
   await runDifferential(trajectories[3]!);
   await runDifferential(trajectories[4]!, {}, "v2");
+  await runDifferential(trajectories[5]!, STANDARD_CAPS, "std");
+  await runDifferential(trajectories[5]!, AIR_CAPS, "air");
 
   // Verify zero surviving daemon, agent, or ssh child processes and zero /proc references to runRoot.
   await Bun.sleep(100);
@@ -1030,7 +1170,7 @@ try {
     }
     assert(survivors.length === 0, `Surviving processes referencing ${runRoot}: ${survivors.join("; ")}`);
   }
-  console.log("PASS 6. zero leftover daemon/claude/ssh processes");
+  console.log("PASS 7. zero leftover daemon/claude/ssh processes");
 } finally {
   adapter.stop(true);
   await emu.close();
