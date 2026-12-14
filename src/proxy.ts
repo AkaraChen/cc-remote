@@ -15,7 +15,7 @@ import type { CallToolRequestParams, JSONRPCMessage } from "@modelcontextprotoco
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { PassThrough, type Readable, type Writable } from "node:stream";
 import { stableHash } from "stable-hash";
-import { EDITS, LOCAL, PREFIX, READS, strip } from "./names";
+import { EDITS, LOCAL, PREFIX, READS, replaceExactToolToken, stripAgentToolResultContent, stripFrame } from "./names";
 import { SHELL } from "./platform";
 import { projectKey, projectsDir } from "./sessions";
 import type { NotebookCellResult, StashedResult, ToolStash } from "./tools";
@@ -74,6 +74,90 @@ type TranscriptMirrorFrame = {
 type OutboundFrame = SDKMessage | SDKControlRequest | SDKControlResponse | TranscriptMirrorFrame;
 type InboundFrame = SDKControlRequest | SDKControlResponse;
 type PendingToolUse = { id: string; name: string; inputHash: string };
+type AgentToolStats = {
+  readCount: number;
+  searchCount: number;
+  bashCount: number;
+  editFileCount: number;
+  linesAdded: number;
+  linesRemoved: number;
+  otherToolCount: number;
+  frameCount?: number;
+};
+type SubagentTracker = {
+  seenToolUses: Set<string>;
+  seenChildResults: Set<string>;
+  stats: AgentToolStats;
+};
+
+const emptyStats = (): AgentToolStats => ({
+  readCount: 0,
+  searchCount: 0,
+  bashCount: 0,
+  editFileCount: 0,
+  linesAdded: 0,
+  linesRemoved: 0,
+  otherToolCount: 0,
+});
+
+const countLines = (s: unknown): number => (typeof s === "string" && s.length > 0 ? s.split("\n").length : 0);
+
+function editLineDelta(toolName: string, input: unknown): { added: number; removed: number } {
+  if (!input || typeof input !== "object" || Array.isArray(input)) return { added: 0, removed: 0 };
+  const obj = input as Record<string, unknown>;
+  if (toolName === "Edit") {
+    if (Array.isArray(obj.edits)) {
+      let added = 0, removed = 0;
+      for (const item of obj.edits) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const edit = item as Record<string, unknown>;
+        added += countLines(edit.new_string);
+        removed += countLines(edit.old_string);
+      }
+      return { added, removed };
+    }
+    return { added: countLines(obj.new_string), removed: countLines(obj.old_string) };
+  }
+  if (toolName === "Write") return { added: countLines(obj.content), removed: 0 };
+  if (toolName === "NotebookEdit") return { added: countLines(obj.new_source), removed: 0 };
+  return { added: 0, removed: 0 };
+}
+
+const hasStatsTotal = (s: Partial<AgentToolStats>) =>
+  (s.readCount ?? 0) + (s.searchCount ?? 0) + (s.bashCount ?? 0) + (s.editFileCount ?? 0) + (s.otherToolCount ?? 0) + (s.frameCount ?? 0) > 0;
+
+function addChildStats(target: AgentToolStats, child: Partial<AgentToolStats>) {
+  target.readCount += child.readCount ?? 0;
+  target.searchCount += child.searchCount ?? 0;
+  target.bashCount += child.bashCount ?? 0;
+  target.editFileCount += child.editFileCount ?? 0;
+  target.linesAdded += child.linesAdded ?? 0;
+  target.linesRemoved += child.linesRemoved ?? 0;
+  target.otherToolCount += child.otherToolCount ?? 0;
+  if (child.frameCount) target.frameCount = (target.frameCount ?? 0) + child.frameCount;
+}
+
+const cloneStats = (s: AgentToolStats): AgentToolStats => ({
+  readCount: s.readCount,
+  searchCount: s.searchCount,
+  bashCount: s.bashCount,
+  editFileCount: s.editFileCount,
+  linesAdded: s.linesAdded,
+  linesRemoved: s.linesRemoved,
+  otherToolCount: s.otherToolCount,
+  ...(s.frameCount ? { frameCount: s.frameCount } : {}),
+});
+
+function singleToolResultBlock(content: SDKUserMessage["message"]["content"] | undefined): ToolResultBlock | undefined {
+  if (!Array.isArray(content)) return undefined;
+  let block: ToolResultBlock | undefined;
+  for (const b of content) {
+    if (b.type !== "tool_result") continue;
+    if (block) return undefined;
+    block = b;
+  }
+  return block;
+}
 
 const firstTextBlock = (content: ToolResultContent): string | undefined =>
   Array.isArray(content) && content.length === 1 && content[0]?.type === "text" ? content[0].text : undefined;
@@ -115,6 +199,97 @@ export function rewriter(s: Session, stash?: ToolStash) {
   const toolUseToReqId = new Map<string, string>();
   const resolved = new Map<string, StashedResult>();
   const editInContext = new Map<string, boolean>();
+  const toolNameById = new Map<string, string>();
+  const deniedToolNames = new Map<string, [string, string]>();
+  const subagentStats = new Map<string, SubagentTracker>();
+
+  const getSubagentTracker = (id: string) =>
+    subagentStats.get(id) ?? subagentStats.set(id, { seenToolUses: new Set(), seenChildResults: new Set(), stats: emptyStats() }).get(id)!;
+
+  const recordSubagentToolUse = (parentToolUseId: string, toolUseId: string, name: string, input: unknown) => {
+    const tracker = getSubagentTracker(parentToolUseId);
+    if (tracker.seenToolUses.has(toolUseId)) return;
+    tracker.seenToolUses.add(toolUseId);
+    const stats = tracker.stats;
+    if (name === "Read") stats.readCount++;
+    else if (name === "Glob" || name === "Grep") stats.searchCount++;
+    else if (name === "Bash" || name === "PowerShell") stats.bashCount++;
+    else if (name === "Agent" || name === "Task" || name === "SubagentHandback") return;
+    else if (EDITS.includes(name)) {
+      stats.editFileCount++;
+      const { added, removed } = editLineDelta(name, input);
+      stats.linesAdded += added;
+      stats.linesRemoved += removed;
+    } else if (
+      name === "Artifact" &&
+      input &&
+      typeof input === "object" &&
+      !Array.isArray(input) &&
+      ((input as Record<string, unknown>).action === "publish" || (input as Record<string, unknown>).action === "update")
+    ) {
+      stats.frameCount = (stats.frameCount ?? 0) + 1;
+    } else {
+      stats.otherToolCount++;
+    }
+  };
+
+  const applySubagentStats = (toolUseId: string, result: unknown): boolean => {
+    const tracker = subagentStats.get(toolUseId);
+    if (!tracker || !hasStatsTotal(tracker.stats)) return false;
+    if (!result || typeof result !== "object" || Array.isArray(result)) return false;
+    const obj = result as { status?: unknown; agentId?: unknown; toolStats?: unknown };
+    if (!("toolStats" in obj) && !(obj.status === "completed" && typeof obj.agentId === "string")) return false;
+    obj.toolStats = cloneStats(tracker.stats);
+    return true;
+  };
+
+  const rollupChildSubagent = (parentToolUseId: string | null | undefined, childToolUseId: string, result: unknown) => {
+    if (typeof parentToolUseId !== "string" || !parentToolUseId) return;
+    const tracked = subagentStats.get(childToolUseId)?.stats;
+    const fromResult =
+      result && typeof result === "object" && !Array.isArray(result)
+        ? ((result as { toolStats?: unknown }).toolStats as Partial<AgentToolStats> | undefined)
+        : undefined;
+    const childStats =
+      tracked && hasStatsTotal(tracked)
+        ? tracked
+        : fromResult && typeof fromResult === "object" && !Array.isArray(fromResult)
+          ? fromResult
+          : undefined;
+    if (!childStats || !hasStatsTotal(childStats)) return;
+    const parent = getSubagentTracker(parentToolUseId);
+    if (parent.seenChildResults.has(childToolUseId)) return;
+    parent.seenChildResults.add(childToolUseId);
+    addChildStats(parent.stats, childStats);
+  };
+
+  const cleanDeniedToolResult = (content: SDKUserMessage["message"]["content"] | undefined): boolean => {
+    if (!Array.isArray(content)) return false;
+    let mutated = false;
+    for (const b of content) {
+      if (b.type !== "tool_result" || !b.is_error || !b.tool_use_id) continue;
+      const pair = deniedToolNames.get(b.tool_use_id);
+      if (!pair) continue;
+      const [rawName, cleanName] = pair;
+      if (typeof b.content === "string") {
+        const next = replaceExactToolToken(b.content, rawName, cleanName);
+        if (next !== b.content) {
+          b.content = next;
+          mutated = true;
+        }
+      } else if (Array.isArray(b.content)) {
+        for (const inner of b.content) {
+          if (inner.type !== "text") continue;
+          const next = replaceExactToolToken(inner.text, rawName, cleanName);
+          if (next !== inner.text) {
+            inner.text = next;
+            mutated = true;
+          }
+        }
+      }
+    }
+    return mutated;
+  };
 
   const recordToolUse = (id: string, rawName: string, input: unknown) => {
     const name = rawName.startsWith(PREFIX) ? rawName.slice(PREFIX.length) : rawName;
@@ -229,13 +404,7 @@ export function rewriter(s: Session, stash?: ToolStash) {
     content: SDKUserMessage["message"]["content"] | undefined,
     trackContext: boolean,
   ): StashedResult["output"] | undefined => {
-    if (!Array.isArray(content)) return undefined;
-    let block: ToolResultBlock | undefined;
-    for (const b of content) {
-      if (b.type !== "tool_result") continue;
-      if (block) return undefined;
-      block = b;
-    }
+    const block = singleToolResultBlock(content);
     if (!block || block.is_error || !block.tool_use_id) return undefined;
     const entry = resolveResult(block.tool_use_id);
     if (!entry) return undefined;
@@ -243,7 +412,21 @@ export function rewriter(s: Session, stash?: ToolStash) {
     return entry.output;
   };
 
+  const observeAssistant = (frame: { parent_tool_use_id?: string | null; message?: { content?: unknown } }) => {
+    const content = frame.message?.content;
+    if (!Array.isArray(content)) return;
+    const parentId = typeof frame.parent_tool_use_id === "string" && frame.parent_tool_use_id ? frame.parent_tool_use_id : undefined;
+    for (const block of content) {
+      if (!block || typeof block !== "object" || (block as { type?: unknown }).type !== "tool_use") continue;
+      const tu = block as { id?: unknown; name?: unknown; input?: unknown };
+      if (typeof tu.id !== "string" || typeof tu.name !== "string") continue;
+      toolNameById.set(tu.id, tu.name);
+      if (parentId) recordSubagentToolUse(parentId, tu.id, tu.name, tu.input);
+    }
+  };
+
   const rewriteAssistant = (frame: SDKAssistantMessage): boolean => {
+    observeAssistant(frame);
     let mutated = false;
     for (const block of frame.message?.content ?? []) {
       if (block.type !== "tool_use") continue;
@@ -274,13 +457,11 @@ export function rewriter(s: Session, stash?: ToolStash) {
       return JSON.stringify(frame);
     };
 
-    if (LOCAL.includes(req.tool_name)) {
+    if (LOCAL.includes(req.tool_name) || req.mcp_server?.name === BRIDGE_SERVER) {
       // Strip MCP origin metadata stamped by remote claude so ACP renders native tool permission prompts.
       delete req.mcp_server;
       delete req.display_name;
       delete req.title;
-      if (req.decision_reason) req.decision_reason = req.decision_reason.replaceAll(PREFIX, "");
-      if (req.description) req.description = req.description.replaceAll(PREFIX, "");
     }
     if (EDITS.includes(req.tool_name)) {
       const target = String(req.input.file_path ?? req.input.notebook_path ?? "");
@@ -316,54 +497,107 @@ export function rewriter(s: Session, stash?: ToolStash) {
     return JSON.stringify(frame);
   };
 
+  const processUserPayload = (
+    content: SDKUserMessage["message"]["content"] | undefined,
+    result: unknown,
+    setResult: (next: unknown) => void,
+    parentToolUseId: string | null | undefined,
+    trackContext: boolean,
+  ): boolean => {
+    let mutated = false;
+    const structured = rewriteUserToolResult(content, trackContext);
+    if (structured !== undefined) {
+      if (parentToolUseId == null || result !== undefined) setResult(structured);
+      return true;
+    }
+    if (cleanDeniedToolResult(content)) mutated = true;
+    const block = singleToolResultBlock(content);
+    if (block?.tool_use_id) {
+      const tn = toolNameById.get(block.tool_use_id);
+      if ((tn === "Agent" || tn === "Task" || tn === "SendMessage" || tn === "Skill") && stripAgentToolResultContent(content)) {
+        mutated = true;
+      }
+      if (applySubagentStats(block.tool_use_id, result)) mutated = true;
+      rollupChildSubagent(parentToolUseId, block.tool_use_id, result);
+    }
+    return mutated;
+  };
+
   function outbound(line: string, reply: (line: string) => void): string | null {
-    let text = strip(line);
-    if (text.includes("/.cc-remote/ws/")) text = text.replace(hostPath, local);
+    const text = line.includes("/.cc-remote/ws/") ? line.replace(hostPath, local) : line;
     if (!text.startsWith("{")) return text;
 
     const m = JSON.parse(text) as OutboundFrame;
+    const deniedRaw = m.type === "system" && "subtype" in m && m.subtype === "permission_denied" && typeof m.tool_name === "string"
+      ? m.tool_name
+      : undefined;
+    let changed = stripFrame(m, (id) => toolNameById.get(id));
+    if (deniedRaw && m.type === "system" && "subtype" in m && m.subtype === "permission_denied" && typeof m.tool_name === "string" && m.tool_name !== deniedRaw && m.tool_use_id) {
+      deniedToolNames.set(m.tool_use_id, [deniedRaw, m.tool_name]);
+    }
+
     switch (m.type) {
       // Raw streaming SSE token/input deltas carry partial fragments and need no proxy rewriting.
       case "stream_event":
-        return text;
+        return changed ? JSON.stringify(m) : text;
       case "system":
-        if (m.subtype !== "init" || !Array.isArray(m.mcp_servers)) return text;
-        m.mcp_servers = m.mcp_servers.filter((srv) => srv.name !== BRIDGE_SERVER);
-        return JSON.stringify(m);
+        if (m.subtype === "init" && Array.isArray(m.mcp_servers)) {
+          m.mcp_servers = m.mcp_servers.filter((srv) => srv.name !== BRIDGE_SERVER);
+          changed = true;
+        }
+        return changed ? JSON.stringify(m) : text;
       case "control_response": {
-        if (m.response?.subtype !== "success") return text;
-        const payload = m.response.response as { mcpServers?: McpServerStatus[] } | undefined;
-        if (!Array.isArray(payload?.mcpServers)) return text;
-        payload.mcpServers = payload.mcpServers.filter((srv) => srv.name !== BRIDGE_SERVER);
-        return JSON.stringify(m);
+        if (m.response?.subtype === "success") {
+          const payload = m.response.response as {
+            mcpServers?: McpServerStatus[];
+            mcpTools?: { serverName?: string }[];
+          } | undefined;
+          if (Array.isArray(payload?.mcpServers)) {
+            payload.mcpServers = payload.mcpServers.filter((srv) => srv.name !== BRIDGE_SERVER);
+            changed = true;
+          }
+          if (Array.isArray(payload?.mcpTools)) {
+            payload.mcpTools = payload.mcpTools.filter((tool) => tool.serverName !== BRIDGE_SERVER);
+            changed = true;
+          }
+        }
+        return changed ? JSON.stringify(m) : text;
       }
       case "assistant":
-        return rewriteAssistant(m) ? JSON.stringify(m) : text;
+        if (rewriteAssistant(m)) changed = true;
+        return changed ? JSON.stringify(m) : text;
       case "user": {
-        const structured = rewriteUserToolResult(m.message?.content, true);
-        if (structured === undefined) return text;
-        m.tool_use_result = structured;
-        return JSON.stringify(m);
+        if (processUserPayload(m.message?.content, m.tool_use_result, (v) => { m.tool_use_result = v; }, m.parent_tool_use_id, true)) {
+          changed = true;
+        }
+        return changed ? JSON.stringify(m) : text;
       }
       case "transcript_mirror": {
         const rest = typeof m.filePath === "string" ? m.filePath.match(/\/projects\/[^/]+\/(.+)$/)?.[1] : undefined;
         if (rest) m.filePath = join(transcripts, rest);
         for (const entry of m.entries ?? []) {
-          const structured = rewriteUserToolResult(entry.message?.content, false);
-          if (structured !== undefined) entry.toolUseResult = structured;
+          if (entry.type === "assistant") observeAssistant(entry as { parent_tool_use_id?: string | null; message?: { content?: unknown } });
+          if (entry.type === "user") {
+            processUserPayload(
+              entry.message?.content,
+              entry.toolUseResult,
+              (v) => { entry.toolUseResult = v; },
+              (entry as { parent_tool_use_id?: string | null }).parent_tool_use_id,
+              false,
+            );
+          }
         }
         return JSON.stringify(m);
       }
       case "control_request": {
         const req = m.request;
-        if (!req) return text;
+        if (!req) return changed ? JSON.stringify(m) : text;
         switch (req.subtype) {
           case "mcp_message":
             if ((req as McpMessageRequest).server_name === BRIDGE_SERVER) bindMcpCall((req as McpMessageRequest).message);
-            return text;
+            return changed ? JSON.stringify(m) : text;
           case "hook_callback": {
             const hook = req as HookCallbackRequest;
-            let changed = false;
             if ("mcp_server" in hook.input && hook.input.mcp_server?.name === BRIDGE_SERVER) {
               delete hook.input.mcp_server;
               changed = true;
@@ -374,6 +608,8 @@ export function rewriter(s: Session, stash?: ToolStash) {
               if (entry) {
                 hook.input.tool_response = entry.output;
                 changed = true;
+              } else if (tuId && applySubagentStats(tuId, hook.input.tool_response)) {
+                changed = true;
               }
             }
             return changed ? JSON.stringify(m) : text;
@@ -381,11 +617,11 @@ export function rewriter(s: Session, stash?: ToolStash) {
           case "can_use_tool":
             return rewriteCanUseTool(m, req as CanUseToolRequest, reply);
           default:
-            return text;
+            return changed ? JSON.stringify(m) : text;
         }
       }
       default:
-        return text;
+        return changed ? JSON.stringify(m) : text;
     }
   }
 
