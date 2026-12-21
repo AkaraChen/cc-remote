@@ -29,7 +29,7 @@ async function memory(cwd: string): Promise<string> {
 
 async function git(cwd: string): Promise<string> {
   const [rawStatus, log] = await Promise.all([
-    run(["git", "status", "--porcelain=v1", "-b"], cwd),
+    run(["git", "-c", "core.quotePath=false", "status", "--porcelain=v1", "-b"], cwd),
     run(["git", "log", "--oneline", "-5"], cwd),
   ]);
   if (!rawStatus) return "";
