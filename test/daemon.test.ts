@@ -1,11 +1,11 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir, userInfo } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { openSpool } from "../src/spool";
-import { daemonEnabled, rsh, splitArgs, uploadCommand } from "../src/ssh";
+import { daemonEnabled, hostDir, rsh, splitArgs, uploadCommand, uploadTranscript } from "../src/ssh";
 import { createLineParser, PROTOCOL, readLine } from "../src/wire";
 
 const dir = mkdtempSync(join(tmpdir(), "cc-remote-daemon-unit-"));
@@ -328,6 +328,40 @@ describe("splitArgs, rsh, and uploadCommand", () => {
     const cmd = uploadCommand("sess-1", "/work/app", 4096);
     expect(cmd).toContain("$(wc -c < \"$F\") -lt 4096");
     expect(cmd).toContain('cat > "$F.tmp" && mv "$F.tmp" "$F"');
+  });
+
+  test("uploadTranscript sends the file only when the host's copy is missing or smaller", async () => {
+    const root = mkdtempSync(join(dir, "upload-")), home = join(root, "home"), log = join(root, "stdin.log");
+    mkdirSync(home);
+    // Stands in for ssh: runs the command with its own HOME and records how many bytes were sent.
+    const fake = join(root, "ssh.sh");
+    writeFileSync(fake, `cat > "${root}/in"\nwc -c < "${root}/in" >> "${log}"\nHOME="${home}" CLAUDE_CONFIG_DIR= sh -c "$1" < "${root}/in"\n`);
+    const cwd = "/work/app", sid = "sess-1", local = join(root, "local.jsonl");
+    const upload = () => uploadTranscript(["sh", fake], sid, cwd, local);
+    const sent = () => { const all = readFileSync(log, "utf8").trim().split(/\s+/).map(Number); rmSync(log); return all; };
+    const remote = () => {
+      const projects = join(home, ".claude/projects"), [project] = readdirSync(projects);
+      return join(projects, project!, `${sid}.jsonl`);
+    };
+
+    writeFileSync(local, "0123456789");
+    await upload();
+    expect(existsSync(join(home, hostDir(cwd)))).toBe(true);
+    expect(readFileSync(remote(), "utf8")).toBe("0123456789");
+    expect(sent()).toEqual([0, 10]);
+
+    await upload();
+    expect(sent()).toEqual([0]);
+
+    writeFileSync(remote(), "longer than the local copy");
+    await upload();
+    expect(readFileSync(remote(), "utf8")).toBe("longer than the local copy");
+    expect(sent()).toEqual([0]);
+
+    writeFileSync(remote(), "short");
+    await upload();
+    expect(readFileSync(remote(), "utf8")).toBe("0123456789");
+    expect(sent()).toEqual([0, 10]);
   });
 });
 
