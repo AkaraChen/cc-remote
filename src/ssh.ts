@@ -70,10 +70,19 @@ const enter = (cwd: string) => `mkdir -p "$HOME"/${quote(hostDir(cwd))} && cd "$
 export const remoteCommand = (args: string[], env: Record<string, string>, cwd: string) =>
   `${enter(cwd)} && ${REMOTE_PATH} exec env ${Object.entries(env).map(([k, v]) => quote(`${k}=${v}`)).join(" ")} claude ${args.map(quote).join(" ")}`;
 
+const PROJECTS = `"\${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$(pwd -P | sed 's/[^a-zA-Z0-9]/-/g')"`;
+const missingOrSmaller = (localBytes: number) => `[ ! -f "$F" ] || [ $(wc -c < "$F") -lt ${Math.max(0, Math.floor(localBytes))} ]`;
+
+/** Exit code of `checkCommand` when the host's transcript is already complete. */
+export const UP_TO_DATE = 3;
+
+/** Asks the host, without sending the transcript, whether it needs it: exits `UP_TO_DATE` when it does not. */
+export const checkCommand = (sessionId: string, cwd: string, localBytes: number): string =>
+  `${enter(cwd)} && P=${PROJECTS} && F="$P"/${quote(`${sessionId}.jsonl`)} && if ${missingOrSmaller(localBytes)}; then exit 0; else exit ${UP_TO_DATE}; fi`;
+
 /** Copies a transcript from stdin into claude's projects folder on the host when missing or smaller. */
 export function uploadCommand(sessionId: string, cwd: string, localBytes: number): string {
-  const projects = `"\${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$(pwd -P | sed 's/[^a-zA-Z0-9]/-/g')"`;
-  return `${enter(cwd)} && P=${projects} && mkdir -p "$P" && F="$P"/${quote(`${sessionId}.jsonl`)} && if [ ! -f "$F" ] || [ $(wc -c < "$F") -lt ${Math.max(0, Math.floor(localBytes))} ]; then cat > "$F.tmp" && mv "$F.tmp" "$F"; else cat >/dev/null; fi`;
+  return `${enter(cwd)} && P=${PROJECTS} && mkdir -p "$P" && F="$P"/${quote(`${sessionId}.jsonl`)} && if ${missingOrSmaller(localBytes)}; then cat > "$F.tmp" && mv "$F.tmp" "$F"; else cat >/dev/null; fi`;
 }
 
 /** Asynchronously uploads a local transcript to the host before starting or attaching to claude. */
@@ -83,13 +92,15 @@ export async function uploadTranscript(
   if (signal?.aborted) return;
   try {
     const size = statSync(file).size;
-    const proc = Bun.spawn([...sshBase, uploadCommand(sessionId, cwd, size)], {
-      stdin: Bun.file(file), stdout: "ignore", stderr: "inherit", windowsHide: true,
-    });
-    const abort = () => { try { proc.kill(); } catch {} };
-    signal?.addEventListener("abort", abort, { once: true });
-    await proc.exited.catch(() => {});
-    signal?.removeEventListener("abort", abort);
+    const run = async (command: string, stdin: "ignore" | ReturnType<typeof Bun.file>) => {
+      const proc = Bun.spawn([...sshBase, command], { stdin, stdout: "ignore", stderr: "inherit", windowsHide: true });
+      const abort = () => { try { proc.kill(); } catch {} };
+      signal?.addEventListener("abort", abort, { once: true });
+      try { return await proc.exited.catch(() => undefined); } finally { signal?.removeEventListener("abort", abort); }
+    };
+    // Ask first: ssh would otherwise stream the whole file even when the host is only going to discard it.
+    if (await run(checkCommand(sessionId, cwd, size), "ignore") === UP_TO_DATE || signal?.aborted) return;
+    await run(uploadCommand(sessionId, cwd, size), Bun.file(file));
   } catch {}
 }
 
@@ -177,7 +188,12 @@ export function spawner(host: string, cwd: string, env: Record<string, string>, 
     const resume = argument(options.args, "--resume");
     const transcript = resume && resume !== uploadedResume && !options.signal?.aborted ? localTranscript(resume, cwd) : undefined;
     if (transcript && resume) {
-      try { Bun.spawnSync([...base, uploadCommand(resume, cwd, statSync(transcript).size)], { stdin: Bun.file(transcript), stdout: "ignore", stderr: "inherit" }); } catch {}
+      try {
+        const size = statSync(transcript).size;
+        if (Bun.spawnSync([...base, checkCommand(resume, cwd, size)], { stdin: "ignore", stdout: "ignore", stderr: "inherit" }).exitCode !== UP_TO_DATE) {
+          Bun.spawnSync([...base, uploadCommand(resume, cwd, size)], { stdin: Bun.file(transcript), stdout: "ignore", stderr: "inherit" });
+        }
+      } catch {}
     }
     const mergedEnv = { ...added, ...env }, session = { cwd, hostDir: hostDir(cwd), mode: argument(options.args, "--permission-mode") ?? "default" };
     if (useDaemon) {
